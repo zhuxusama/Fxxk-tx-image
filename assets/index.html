@@ -1,0 +1,1461 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PicDiet · 极轻本地 AI 图库瘦身与硬链接去重</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel-2: #182133;
+    --border: #243047;
+    --text: #e6edf7;
+    --muted: #8fa3bf;
+    --accent: #3b82f6;
+    --accent-2: #6366f1;
+    --danger: #ef4444;
+    --warn: #f59e0b;
+    --ok: #10b981;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  header {
+    position: sticky; top: 0; z-index: 40;
+    background: rgba(11, 15, 23, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: 0.2px; }
+  .pill {
+    font-size: 12px; padding: 3px 10px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.gpu { color: #34d399; border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.1); }
+  .pill.running { color: #93c5fd; border-color: rgba(59,130,246,0.55); background: rgba(59,130,246,0.18); cursor: pointer; }
+  .progress-wrap { height: 14px; background: #0d1320; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 12px 0; }
+  .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #3b82f6, #8b5cf6, #10b981); transition: width 0.35s ease; }
+  .log-box {
+    background: #070b12; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px;
+    color: #cbd5e1; height: 240px; overflow-y: auto; white-space: pre-wrap; line-height: 1.55;
+  }
+  .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chip {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  nav { display: flex; gap: 6px; flex-wrap: wrap; }
+  nav button {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500;
+    transition: all 0.15s;
+  }
+  nav button:hover { color: var(--text); background: var(--panel); }
+  nav button.active {
+    color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    box-shadow: 0 4px 14px rgba(59, 130, 246, 0.28);
+  }
+  main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 60px; }
+  .banner {
+    background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3);
+    color: #fcd34d; padding: 10px 16px; border-radius: 10px; font-size: 13px;
+    margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  }
+  .tab { display: none; }
+  .tab.active { display: block; }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px;
+  }
+  .card .k { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .card .v { font-size: 26px; font-weight: 700; letter-spacing: -0.5px; }
+  .card .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; margin-bottom: 20px; }
+  .section-title { font-size: 15px; font-weight: 600; margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; }
+
+  .bar-row {
+    display: grid; grid-template-columns: 165px 1fr 130px; align-items: center; gap: 12px;
+    padding: 8px 6px; border-radius: 8px; cursor: pointer; transition: background 0.12s;
+  }
+  .bar-row:hover { background: var(--panel-2); }
+  .bar-track { height: 10px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; }
+  .bar-label { font-size: 13px; display: flex; align-items: center; gap: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .bar-meta { font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+
+  .toolbar {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; margin-bottom: 16px; display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  select, input[type="text"], input[type="number"] {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 7px 10px; border-radius: 8px; font-size: 13px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+
+  .btn {
+    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text); font-size: 13px; font-weight: 500;
+    cursor: pointer; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { filter: brightness(1.15); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+  .btn.danger:hover { background: var(--danger); color: #fff; }
+  .btn.ok { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+  .btn.ok:hover { background: var(--ok); color: #052e16; }
+
+  .action-strip {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; margin-bottom: 14px; font-size: 13px;
+  }
+
+  .gallery {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 12px;
+  }
+  .tile {
+    background: var(--panel); border: 2px solid var(--border); border-radius: 10px;
+    overflow: hidden; position: relative; transition: border-color 0.12s, transform 0.12s;
+    content-visibility: auto; contain-intrinsic-size: 200px 268px;
+  }
+  .tile.selected { border-color: var(--danger); box-shadow: 0 0 0 2px rgba(239,68,68,0.25); }
+  .tile-img-wrap {
+    aspect-ratio: 1 / 1; background: #070a10; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; cursor: zoom-in; position: relative;
+  }
+  .tile-img-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile-check {
+    position: absolute; top: 8px; left: 8px; width: 20px; height: 20px; cursor: pointer; z-index: 3;
+    accent-color: var(--danger);
+  }
+  .tile-badge {
+    position: absolute; top: 8px; right: 8px; font-size: 11px; padding: 2px 7px; border-radius: 6px;
+    background: rgba(11, 15, 23, 0.82); color: #fff; font-weight: 600;
+  }
+  .tile-info { padding: 8px 10px; font-size: 12px; }
+  .tile-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .tile-cat { font-size: 11px; padding: 2px 6px; border-radius: 5px; font-weight: 600; color: #fff; }
+  .tile-sub { color: var(--muted); font-size: 11px; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .pager { display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 18px; }
+
+  .dup-group {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  .dup-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .dup-members { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 10px; }
+  .dup-card {
+    background: var(--panel-2); border: 2px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .dup-card.keeper { border-color: var(--ok); }
+  .dup-card.cross { border-color: var(--warn); }
+  .dup-tag {
+    display: inline-block; font-size: 11px; padding: 2px 6px; border-radius: 5px; font-weight: 600;
+  }
+  .dup-tag.keep { background: rgba(16,185,129,0.2); color: #6ee7b7; }
+  .dup-tag.link { background: rgba(59,130,246,0.2); color: #93c5fd; }
+  .dup-tag.cross { background: rgba(245,158,11,0.2); color: #fcd34d; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+
+  #lightbox {
+    display: none; position: fixed; inset: 0; z-index: 100;
+    background: rgba(0, 0, 0, 0.88); backdrop-filter: blur(6px);
+    align-items: center; justify-content: center; flex-direction: column; padding: 24px;
+  }
+  #lightbox.open { display: flex; }
+  #lightbox img { max-width: 92vw; max-height: 80vh; border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); }
+  #lightbox-meta { color: #cbd5e1; font-size: 13px; margin-top: 12px; text-align: center; max-width: 90vw; word-break: break-all; }
+
+  #toast {
+    position: fixed; top: 72px; left: 50%; transform: translateX(-50%); z-index: 150;
+    background: #1e293b; border: 1px solid var(--accent); color: #fff;
+    padding: 12px 22px; border-radius: 10px; font-size: 14px; font-weight: 500;
+    box-shadow: 0 12px 36px rgba(0,0,0,0.65); display: none; max-width: 680px; text-align: center;
+  }
+  #toast.err { background: #450a0a; border-color: #ef4444; color: #fecaca; }
+  #toast.ok { background: #064e3b; border-color: #10b981; color: #d1fae5; }
+  #confirm-modal {
+    display: none; position: fixed; inset: 0; z-index: 140;
+    background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(4px);
+    align-items: center; justify-content: center; padding: 20px;
+  }
+  #confirm-modal.open { display: flex; }
+  .modal-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 22px 24px; max-width: 480px; width: 100%;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+  }
+  .modal-card h3 { margin: 0 0 10px; font-size: 17px; }
+  .modal-card p { margin: 0 0 18px; font-size: 13px; color: var(--muted); white-space: pre-line; line-height: 1.65; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+  .empty { text-align: center; padding: 48px 20px; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>PicDiet</h1>
+    <span class="pill gpu" id="gpu-pill">GPU 检测中...</span>
+    <span class="pill" id="target-pill">目录加载中...</span>
+    <span class="pill running" id="pipe-mini-pill" style="display:none;" onclick="switchTab('scan')">⚡ 扫描中...</span>
+  </div>
+  <nav>
+    <button class="active" data-tab="dashboard">空间大盘</button>
+    <button data-tab="scan">⚡ 扫描分析</button>
+    <button data-tab="browse">分类 &amp; 大图清理</button>
+    <button data-tab="search">中文 AI 搜图清理</button>
+    <button data-tab="dedup">重复图硬链接合并</button>
+    <button data-tab="quarantine">隔离区 &amp; 一键撤销</button>
+  </nav>
+</header>
+
+<main>
+  <div class="banner">
+    <span>🛡️ <strong>安全模式已启用</strong>：所有清理操作只会把图片移动到 <code id="banner-q-path">同盘 _PicDiet_Quarantine 目录</code>（支持一键撤销），不会直接永久删除。执行批量移入隔离区或硬链接前，建议先关闭聊天软件（如 QQ / 微信）以免文件占用。</span>
+    <button class="btn" onclick="refreshAll()">刷新数据</button>
+  </div>
+
+  <!-- TAB 1: DASHBOARD -->
+  <section id="tab-dashboard" class="tab active">
+    <div class="cards" id="kpi-cards"></div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-title">
+          <span>AI 分类空间占比（点击直接进入清理）</span>
+          <button class="btn primary" onclick="switchTab('scan')">⚡ 去扫描 / 增量更新</button>
+        </div>
+        <div id="cat-bars"></div>
+      </div>
+      <div class="card">
+        <div class="section-title">
+          <span>文件体积分布 &amp; 格式占比</span>
+        </div>
+        <div id="size-bars"></div>
+        <hr style="border:0;border-top:1px solid var(--border);margin:14px 0;">
+        <div id="ext-bars"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title">
+        <span>重复图片硬链接省空间预估（保留最高画质，聊天记录不裂图）</span>
+        <button class="btn primary" onclick="switchTab('dedup')">前往重复图合并 →</button>
+      </div>
+      <div class="cards" id="dedup-summary-cards" style="margin-bottom:0;"></div>
+    </div>
+  </section>
+
+  <!-- TAB: FAST SCAN & AI PIPELINE -->
+  <section id="tab-scan" class="tab">
+    <div class="card" style="margin-bottom:16px;">
+      <div class="section-title">
+        <span>⚡ 极速融合扫描 + RTX GPU AI 打标 + 三级去重（纯只读，不删任何原图）</span>
+        <span class="pill" id="scan-accel-pill">引擎：Rust Rayon 并行枚举 + ONNX DirectML/CPU 推理</span>
+      </div>
+
+      <div class="field" style="margin-bottom:10px;">
+        <label>要扫描分析的图片文件夹路径（自动探测 QQ / 微信 / 系统图库，也可粘贴任意路径）</label>
+        <input type="text" id="p-dir" style="width:100%;" placeholder="自动探测中，或手动粘贴任意本地图片文件夹路径..." />
+        <div class="preset-chips" id="p-presets"></div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;margin-top:12px;">
+        <div class="field">
+          <label>扫描上限（留空 = 全量扫描）</label>
+          <input type="number" id="p-limit" placeholder="留空表示全量" min="0" style="width:150px;" />
+        </div>
+        <div class="field">
+          <label>快捷数量</label>
+          <div style="display:flex;gap:6px;">
+            <button class="btn" onclick="document.getElementById('p-limit').value=''">全量</button>
+            <button class="btn" onclick="document.getElementById('p-limit').value='2000'">2,000 张</button>
+            <button class="btn" onclick="document.getElementById('p-limit').value='10000'">10,000 张</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>GPU 批大小</label>
+          <select id="p-batch">
+            <option value="128">32（CPU 省内存）</option>
+            <option value="64" selected>64（推荐 DirectML）</option>
+            <option value="256">128（高吞吐）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>CPU 预取线程</label>
+          <select id="p-workers">
+            <option value="8">8 线程</option>
+            <option value="12" selected>12 线程（推荐）</option>
+            <option value="16">16 线程</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:18px;margin-top:14px;font-size:13px;color:var(--muted);">
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="p-dedup" checked /> 扫描打标完成后自动计算重复组（Stage 3）
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="p-ev" checked /> 优先调用 Everything 索引（未装 es.exe 时自动无缝使用 16 线程并行 scandir）
+        </label>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:16px;">
+        <button class="btn primary" id="btn-pipe-start" onclick="startPipeline(false)">🚀 开始极速扫描 &amp; AI 打标</button>
+        <button class="btn" id="btn-pipe-dedup" onclick="startPipeline(true)">🔁 仅重算重复组</button>
+        <button class="btn danger" id="btn-pipe-stop" onclick="stopPipeline()" disabled>⏹ 停止并保存断点</button>
+      </div>
+
+      <div style="margin-top:14px;font-size:12px;color:var(--muted);line-height:1.7;">
+        <strong>已内置 5 项加速技术</strong>：① 多线程并行目录枚举（复用 Windows <code>WIN32_FIND_DATA</code>，2,297 个子目录约 2~7 秒扫完清单，支持 Everything 索引）；② 单遍融合读盘（磁盘只读 1 次、图片只解 1 次）；③ <code>libjpeg</code> 硬件级 IDCT 降采样解码；④ 字节大小唯一文件自动跳过 SHA-256（省 90%+ 哈希）；⑤ CPU 多线程队列异步预取 + RTX GPU 端直接完成 Tensor 归一化。支持随时停止、下次自动断点续扫！
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span id="p-stage-title">任务状态：空闲</span>
+        <span id="p-pct-text" style="font-variant-numeric:tabular-nums;color:#60a5fa;font-weight:700;">0%</span>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="p-bar"></div></div>
+      <div class="cards" style="margin-top:14px;margin-bottom:14px;">
+        <div class="card" style="background:var(--panel-2)"><div class="k">发现图片 / 跳过缓存</div><div class="v" style="font-size:20px" id="p-found">0 / 0</div><div class="sub" id="p-method">枚举方式：—</div></div>
+        <div class="card" style="background:var(--panel-2)"><div class="k">本次处理进度</div><div class="v" style="font-size:20px" id="p-prog">0 / 0</div><div class="sub" id="p-corrupt">损坏跳过：0</div></div>
+        <div class="card" style="background:var(--panel-2)"><div class="k">实时处理速度</div><div class="v" style="font-size:20px;color:#34d399" id="p-speed">0 张/秒</div><div class="sub" id="p-elapsed">已耗时：0s</div></div>
+        <div class="card" style="background:var(--panel-2)"><div class="k">预计剩余时间</div><div class="v" style="font-size:20px;color:#60a5fa" id="p-eta">—</div><div class="sub">随时可点停止，断点自动保留</div></div>
+      </div>
+      <div class="log-box" id="p-logs">等待启动扫描分析任务...</div>
+    </div>
+  </section>
+
+  <!-- TAB 2: CATEGORY & LARGE IMAGE CLEANUP -->
+  <section id="tab-browse" class="tab">
+    <div class="toolbar">
+      <div class="field">
+        <label>AI 分类</label>
+        <select id="f-cat" onchange="loadBrowse(1)"></select>
+      </div>
+      <div class="field">
+        <label>置信度下限: <strong id="f-min-lbl">0.00</strong></label>
+        <input type="range" id="f-min" min="0" max="0.98" step="0.02" value="0" oninput="document.getElementById('f-min-lbl').textContent=Number(this.value).toFixed(2)" onchange="loadBrowse(1)" />
+      </div>
+      <div class="field">
+        <label>置信度上限: <strong id="f-max-lbl">1.00</strong></label>
+        <input type="range" id="f-max" min="0.05" max="1" step="0.02" value="1" oninput="document.getElementById('f-max-lbl').textContent=Number(this.value).toFixed(2)" onchange="loadBrowse(1)" />
+      </div>
+      <div class="field">
+        <label>格式</label>
+        <select id="f-ext" onchange="loadBrowse(1)">
+          <option value="all">全部格式</option>
+          <option value=".png">.png（无损大图）</option>
+          <option value=".jpg">.jpg</option>
+          <option value=".gif">.gif（动图）</option>
+          <option value=".webp">.webp</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>最小体积 (MB)</label>
+        <select id="f-min-mb" onchange="loadBrowse(1)">
+          <option value="0">不限</option>
+          <option value="0.5">≥ 0.5 MB</option>
+          <option value="1">≥ 1 MB</option>
+          <option value="2">≥ 2 MB</option>
+          <option value="5">≥ 5 MB</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>排序</label>
+        <select id="f-sort" onchange="loadBrowse(1)">
+          <option value="size_desc">按体积从大到小</option>
+          <option value="score_desc">按置信度从高到低</option>
+          <option value="score_asc">按置信度从低到高（看边界）</option>
+          <option value="mtime_desc">按时间最新</option>
+          <option value="mtime_asc">按时间最早</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>每页张数</label>
+        <input type="number" id="f-page-size" list="ps-presets" value="60" min="10" max="1000" step="10" style="width:92px;" onchange="savePagePrefs();loadBrowse(1)" />
+      </div>
+      <button class="btn primary" onclick="loadBrowse(1)">筛选</button>
+    </div>
+    <datalist id="ps-presets">
+      <option value="30"></option>
+      <option value="60"></option>
+      <option value="120"></option>
+      <option value="200"></option>
+      <option value="300"></option>
+      <option value="500"></option>
+    </datalist>
+    <datalist id="ds-presets">
+      <option value="10"></option>
+      <option value="15"></option>
+      <option value="30"></option>
+      <option value="50"></option>
+      <option value="100"></option>
+    </datalist>
+
+    <div class="action-strip">
+      <div id="browse-summary">加载中...</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;">
+          <input type="checkbox" id="browse-inc-dup" checked /> 连带清理同组重复副本
+        </label>
+        <button class="btn" onclick="selectPageAll('browse', true)">全选本页</button>
+        <button class="btn" onclick="selectPageAll('browse', false)">取消选择</button>
+        <button class="btn danger" id="btn-quar-sel" onclick="quarantineSelected('browse')">移入隔离区（已选 <span id="browse-sel-cnt">0</span>）</button>
+        <button class="btn danger" id="btn-quar-filter" onclick="quarantineCurrentFilter()">一键把当前筛选全部移入隔离区</button>
+      </div>
+    </div>
+
+    <div class="gallery" id="browse-gallery"></div>
+    <div class="action-strip" style="margin-top:16px;">
+      <div id="browse-summary-bottom" style="color:var(--muted);"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="btn" onclick="selectPageAll('browse', true)">全选本页</button>
+        <button class="btn" onclick="selectPageAll('browse', false)">取消选择</button>
+        <button class="btn danger" onclick="quarantineSelected('browse')">移入隔离区（已选 <span class="browse-sel-cnt">0</span>）</button>
+        <button class="btn danger" onclick="quarantineCurrentFilter()">一键把当前筛选全部移入隔离区</button>
+        <button class="btn" onclick="window.scrollTo({top:0,behavior:'smooth'})">↑ 回顶部</button>
+      </div>
+    </div>
+    <div class="pager" id="browse-pager"></div>
+  </section>
+
+  <!-- TAB 3: SEMANTIC SEARCH -->
+  <section id="tab-search" class="tab">
+    <div class="toolbar">
+      <div class="field" style="flex:1;min-width:260px;">
+        <label>输入任意中文或英文描述（支持本地 GPU 实时语义搜图）</label>
+        <input type="text" id="s-query" placeholder="例如：二次元动漫少女 / 熊猫头表情包 / QQ聊天记录截图 / 游戏结算界面 / 二维码" onkeydown="if(event.key==='Enter') runSearch()" />
+      </div>
+      <div class="field">
+        <label>相似度阈值: <strong id="s-sim-lbl">0.115</strong></label>
+        <input type="range" id="s-sim" min="0.05" max="0.22" step="0.005" value="0.115" oninput="document.getElementById('s-sim-lbl').textContent=Number(this.value).toFixed(3)" />
+      </div>
+      <div class="field">
+        <label>格式</label>
+        <select id="s-ext">
+          <option value="all">全部</option>
+          <option value=".png">.png</option>
+          <option value=".jpg">.jpg</option>
+          <option value=".gif">.gif</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>最小体积</label>
+        <select id="s-min-mb">
+          <option value="0">不限</option>
+          <option value="0.5">≥ 0.5 MB</option>
+          <option value="1">≥ 1 MB</option>
+          <option value="2">≥ 2 MB</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>排序</label>
+        <select id="s-sort">
+          <option value="sim_desc">按相似度最高</option>
+          <option value="size_desc">按体积最大</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>展示张数</label>
+        <input type="number" id="s-limit" list="ps-presets" value="180" min="10" max="1000" step="20" style="width:92px;" onchange="savePagePrefs()" />
+      </div>
+      <button class="btn primary" onclick="runSearch()">开始搜图</button>
+    </div>
+
+    <div class="action-strip" id="search-strip" style="display:none;">
+      <div id="search-summary"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="btn" onclick="selectPageAll('search', true)">全选本页</button>
+        <button class="btn" onclick="selectPageAll('search', false)">取消选择</button>
+        <button class="btn danger" onclick="quarantineSelected('search')">移入隔离区（已选 <span id="search-sel-cnt">0</span>）</button>
+        <button class="btn danger" onclick="quarantineSearchAll()">全部匹配结果移入隔离区</button>
+      </div>
+    </div>
+
+    <div class="gallery" id="search-gallery">
+      <div class="empty" style="grid-column:1/-1;">输入关键词按回车，即可在毫秒级搜索所有已编码的图片（首次搜索会加载文本编码器，约 3 秒）。</div>
+    </div>
+    <div class="action-strip" id="search-strip-bottom" style="display:none;margin-top:16px;">
+      <div id="search-summary-bottom" style="color:var(--muted);"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button class="btn" onclick="selectPageAll('search', true)">全选本页</button>
+        <button class="btn" onclick="selectPageAll('search', false)">取消选择</button>
+        <button class="btn danger" onclick="quarantineSelected('search')">移入隔离区（已选 <span class="search-sel-cnt">0</span>）</button>
+        <button class="btn danger" onclick="quarantineSearchAll()">全部匹配结果移入隔离区</button>
+        <button class="btn" onclick="window.scrollTo({top:0,behavior:'smooth'})">↑ 回顶部</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: DEDUP HARDLINK -->
+  <section id="tab-dedup" class="tab">
+    <div class="toolbar" style="justify-content:space-between;">
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+        <div class="field">
+          <label>去重层级</label>
+          <select id="d-tier" onchange="loadDedup(1)">
+            <option value="strict_visual">L2 严格同图重压缩（已过 4×4 防换字校验，推荐）</option>
+            <option value="exact">L1 字节 100% 相同（SHA-256 完全一致）</option>
+            <option value="similar_review">L3 视觉相似图（含换字表情包，仅人工复核）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>状态</label>
+          <select id="d-status" onchange="loadDedup(1)">
+            <option value="pending">待处理</option>
+            <option value="merged">已合并</option>
+            <option value="dismissed">已忽略</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>每页组数</label>
+          <input type="number" id="d-page-size" list="ds-presets" value="15" min="5" max="200" step="5" style="width:86px;" onchange="savePagePrefs();loadDedup(1)" />
+        </div>
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px;padding-bottom:6px;">
+          <input type="checkbox" id="d-same-ext" checked /> 仅同后缀硬链接（最稳，避免 .png/.jpg 混链）
+        </label>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn" onclick="recomputeDedup()">重新计算重复组</button>
+        <button class="btn ok" id="btn-hl-tier" onclick="hardlinkEntireTier()">一键硬链接合并当前层级全部待处理组</button>
+      </div>
+    </div>
+
+    <div class="action-strip" id="dedup-strip">加载中...</div>
+    <div id="dedup-list"></div>
+    <div class="pager" id="dedup-pager"></div>
+  </section>
+
+  <!-- TAB 5: QUARANTINE & UNDO -->
+  <section id="tab-quarantine" class="tab">
+    <div class="card">
+      <div class="section-title">
+        <span>隔离区与操作批次日志（可随时一键撤销；确认无误后再清空释放物理空间）</span>
+        <button class="btn" onclick="loadBatches()">刷新日志</button>
+      </div>
+      <p style="font-size:13px;color:var(--muted);margin-top:0;">
+        💡 <strong>关于空间释放</strong>：移入隔离区或硬链接替换时，原文件会被安全挪到 <code id="q-root-path">...</code>。
+        在你打开 QQ 翻看聊天记录确认没有误删之后，点击对应批次右侧的 <strong>“彻底清空备份”</strong>（或直接手动删除该隔离目录），D 盘剩余空间就会立刻释放出来！
+      </p>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px;padding:12px;background:var(--panel-2);border-radius:10px;border:1px solid var(--border);">
+        <span style="font-size:13px;color:var(--muted);">隔离区目录：</span>
+        <input type="text" id="q-dir-input" style="flex:1;min-width:280px;" />
+        <button class="btn primary" onclick="saveQuarantineDir()">保存并测试写入权限</button>
+      </div>
+      <div id="batches-wrap"></div>
+    </div>
+  </section>
+</main>
+
+<div id="lightbox" onclick="closeLightbox()">
+  <img id="lightbox-img" src="" alt="preview" />
+  <div id="lightbox-meta"></div>
+</div>
+<div id="confirm-modal">
+  <div class="modal-card">
+    <h3 id="cm-title">确认操作</h3>
+    <p id="cm-body"></p>
+    <div class="modal-actions">
+      <button class="btn" id="cm-cancel">取消</button>
+      <button class="btn danger" id="cm-ok">确认执行</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+const state = {
+  stats: null,
+  browsePage: 1,
+  browseItems: [],
+  browseTotal: 0,
+  browseTotalHuman: '0 B',
+  browseSel: new Set(),
+  searchItems: [],
+  searchAllIds: [],
+  searchSel: new Set(),
+  dedupPage: 1,
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function toast(msg, ms = 4500, type = '') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = type || '';
+  el.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, ms);
+}
+
+function askConfirm(title, body, okText = '确认执行', btnClass = 'danger') {
+  return new Promise(resolve => {
+    const modal = document.getElementById('confirm-modal');
+    const okBtn = document.getElementById('cm-ok');
+    const cancelBtn = document.getElementById('cm-cancel');
+    document.getElementById('cm-title').textContent = title;
+    document.getElementById('cm-body').textContent = body;
+    okBtn.textContent = okText;
+    okBtn.className = 'btn ' + btnClass;
+    modal.classList.add('open');
+
+    const cleanup = (val) => {
+      modal.classList.remove('open');
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      modal.onclick = null;
+      resolve(val);
+    };
+    okBtn.onclick = () => cleanup(true);
+    cancelBtn.onclick = () => cleanup(false);
+    modal.onclick = (e) => { if (e.target === modal) cleanup(false); };
+  });
+}
+
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  if (!res.ok) {
+    const t = await res.text();
+    throw new Error(t || res.statusText);
+  }
+  return res.json();
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.tab').forEach(s => s.classList.toggle('active', s.id === 'tab-' + tab));
+  if (tab === 'scan') { loadPresets(); pollPipelineStatus(); }
+  if (tab === 'browse') loadBrowse(state.browsePage);
+  if (tab === 'dedup') loadDedup(state.dedupPage);
+  if (tab === 'quarantine') loadBatches();
+}
+document.querySelectorAll('nav button').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+function openLightbox(id, metaText) {
+  document.getElementById('lightbox-img').src = `/api/image/${id}`;
+  document.getElementById('lightbox-meta').textContent = metaText;
+  document.getElementById('lightbox').classList.add('open');
+}
+function closeLightbox() {
+  document.getElementById('lightbox').classList.remove('open');
+  document.getElementById('lightbox-img').src = '';
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+
+async function loadStats() {
+  const s = await api('/api/stats');
+  state.stats = s;
+  document.getElementById('gpu-pill').textContent = s.model_status && s.model_status.vision_ready
+    ? `AI: ${s.model_status.vision_model} · ${s.model_status.vision_backend}`
+    : '零模型极速去重模式';
+  document.getElementById('target-pill').textContent = s.target_dir;
+  document.getElementById('q-root-path').textContent = s.quarantine_dir;
+  document.getElementById('banner-q-path').textContent = s.quarantine_dir;
+  const qInp = document.getElementById('q-dir-input');
+  if (qInp && !qInp.value) qInp.value = s.quarantine_dir;
+
+  const t = s.totals;
+  document.getElementById('kpi-cards').innerHTML = `
+    <div class="card"><div class="k">当前待分析/保留图片</div><div class="v">${esc(t.active_human)}</div><div class="sub">${t.active_count.toLocaleString()} 张活跃图片（已 AI 编码 ${t.embedded_count.toLocaleString()} 张）</div></div>
+    <div class="card"><div class="k">已移入隔离区（待清空释放）</div><div class="v" style="color:#f87171">${esc(t.quarantined_human)}</div><div class="sub">${t.quarantined_count.toLocaleString()} 张可随时撤销</div></div>
+    <div class="card"><div class="k">已硬链接去重</div><div class="v" style="color:#34d399">${esc(t.hardlinked_human)}</div><div class="sub">${t.hardlinked_count.toLocaleString()} 个重复文件已指向最高画质原图</div></div>
+    <div class="card"><div class="k">损坏/不可读图片</div><div class="v" style="color:#94a3b8">${t.corrupt_count.toLocaleString()}</div><div class="sub">视觉：${esc(s.model_status?.vision_model || "未加载")} · 搜图：${s.model_status?.text_search_ready ? "已就绪" : "可选插件"}</div></div>
+  `;
+
+  // Category select options
+  const sel = document.getElementById('f-cat');
+  const prevCat = sel.value || 'all';
+  sel.innerHTML = `<option value="all">全部分类 (${t.active_count.toLocaleString()})</option>` +
+    s.category_defs.map(c => {
+      const hit = s.categories.find(x => x.key === c.key);
+      const info = hit ? `${hit.human} / ${hit.count.toLocaleString()} 张` : '0 张';
+      return `<option value="${esc(c.key)}">${esc(c.label)} (${esc(info)})</option>`;
+    }).join('');
+  sel.value = prevCat;
+
+  // Category bars
+  const maxCatBytes = Math.max(1, ...s.categories.map(c => c.bytes));
+  document.getElementById('cat-bars').innerHTML = s.categories.map(c => {
+    const pct = (c.bytes / maxCatBytes * 100).toFixed(1);
+    return `
+      <div class="bar-row" onclick="jumpCategory('${esc(c.key)}')">
+        <div class="bar-label"><span class="dot" style="background:${esc(c.color)}"></span>${esc(c.label)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${esc(c.color)}"></div></div>
+        <div class="bar-meta"><strong>${esc(c.human)}</strong> · ${c.count.toLocaleString()}</div>
+      </div>
+    `;
+  }).join('') || '<div class="empty">尚无数据，请先运行 一键扫描分析.bat</div>';
+
+  // Size bars
+  const maxSz = Math.max(1, ...s.size_buckets.map(b => b.bytes));
+  document.getElementById('size-bars').innerHTML = s.size_buckets.map(b => {
+    const pct = (b.bytes / maxSz * 100).toFixed(1);
+    return `
+      <div class="bar-row" onclick="jumpSize(${b.min_mb})">
+        <div class="bar-label">${esc(b.label)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:#3b82f6"></div></div>
+        <div class="bar-meta"><strong>${esc(b.human)}</strong> · ${b.count.toLocaleString()}</div>
+      </div>
+    `;
+  }).join('');
+
+  // Ext bars
+  const maxExt = Math.max(1, ...s.extensions.map(e => e.bytes));
+  document.getElementById('ext-bars').innerHTML = s.extensions.map(e => {
+    const pct = (e.bytes / maxExt * 100).toFixed(1);
+    return `
+      <div class="bar-row" onclick="jumpExt('${esc(e.ext)}')">
+        <div class="bar-label">格式 ${esc(e.ext)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:#06b6d4"></div></div>
+        <div class="bar-meta"><strong>${esc(e.human)}</strong> · ${e.count.toLocaleString()}</div>
+      </div>
+    `;
+  }).join('');
+
+  // Dedup summary
+  const tiers = [
+    { key: 'exact', title: 'L1 字节完全相同 (SHA-256)', color: '#10b981' },
+    { key: 'strict_visual', title: 'L2 严格同图重压缩（过防换字校验）', color: '#3b82f6' },
+    { key: 'similar_review', title: 'L3 视觉相似图（人工复核）', color: '#f59e0b' },
+  ];
+  document.getElementById('dedup-summary-cards').innerHTML = tiers.map(tr => {
+    const d = s.dedup[tr.key] || { groups: 0, dup_files: 0, savable_human: '0 B', same_ext_savable_human: '0 B' };
+    return `
+      <div class="card" style="cursor:pointer" onclick="document.getElementById('d-tier').value='${tr.key}';switchTab('dedup')">
+        <div class="k">${tr.title}</div>
+        <div class="v" style="color:${tr.color}">${esc(d.same_ext_savable_human)}</div>
+        <div class="sub">${d.groups.toLocaleString()} 组 / ${d.dup_files.toLocaleString()} 张冗余副本（含跨格式共 ${esc(d.savable_human)}）</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function jumpCategory(cat) {
+  document.getElementById('f-cat').value = cat;
+  document.getElementById('f-ext').value = 'all';
+  document.getElementById('f-min-mb').value = '0';
+  document.getElementById('f-min').value = '0.50';
+  document.getElementById('f-min-lbl').textContent = '0.50';
+  document.getElementById('f-max').value = '1';
+  document.getElementById('f-max-lbl').textContent = '1.00';
+  switchTab('browse');
+}
+function jumpSize(minMb) {
+  document.getElementById('f-cat').value = 'all';
+  document.getElementById('f-min-mb').value = String(minMb);
+  document.getElementById('f-min').value = '0';
+  document.getElementById('f-min-lbl').textContent = '0.00';
+  switchTab('browse');
+}
+function jumpExt(ext) {
+  document.getElementById('f-cat').value = 'all';
+  document.getElementById('f-ext').value = ext;
+  document.getElementById('f-min').value = '0';
+  document.getElementById('f-min-lbl').textContent = '0.00';
+  switchTab('browse');
+}
+
+function renderGallery(mode, items) {
+  const el = document.getElementById(mode + '-gallery');
+  const selSet = mode === 'browse' ? state.browseSel : state.searchSel;
+  if (!items.length) {
+    el.innerHTML = '<div class="empty" style="grid-column:1/-1;">当前筛选条件下没有图片。</div>';
+    return;
+  }
+  el.innerHTML = items.map(it => {
+    const checked = selSet.has(it.id);
+    const badge = mode === 'search'
+      ? `匹配 ${(it.search_sim * 100).toFixed(1)}%`
+      : `${(it.top_score * 100).toFixed(0)}%`;
+    const metaText = `${it.rel_path} | ${it.size_human} | ${it.width}×${it.height} | ${it.category_label} (${(it.top_score*100).toFixed(1)}%)`;
+    return `
+      <div class="tile ${checked ? 'selected' : ''}" id="tile-${mode}-${it.id}">
+        <input type="checkbox" class="tile-check" ${checked ? 'checked' : ''} onchange="toggleSel('${mode}', ${it.id}, this.checked)" />
+        <span class="tile-badge">${esc(badge)}</span>
+        <div class="tile-img-wrap" data-meta="${esc(metaText)}" onclick="openLightbox(${it.id}, this.dataset.meta)">
+          <img loading="lazy" decoding="async" width="260" height="260" src="/api/thumb/${it.id}" alt="" />
+        </div>
+        <div class="tile-info" style="cursor:pointer;" onclick="toggleSelCard('${mode}', ${it.id})">
+          <div class="tile-row">
+            <span class="tile-cat" style="background:${esc(it.category_color)}">${esc(it.category_label)}</span>
+            <strong>${esc(it.size_human)}</strong>
+          </div>
+          <div class="tile-sub">${it.width}×${it.height} · ${esc(it.ext)}${it.is_animated ? ' · 动图' : ''}</div>
+          <div class="tile-sub" title="${esc(it.rel_path)}">${esc(it.rel_path)}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+  updateSelBadge(mode);
+}
+
+function toggleSel(mode, id, on) {
+  const s = mode === 'browse' ? state.browseSel : state.searchSel;
+  if (on) s.add(id); else s.delete(id);
+  const tile = document.getElementById(`tile-${mode}-${id}`);
+  if (tile) {
+    tile.classList.toggle('selected', on);
+    const cb = tile.querySelector('.tile-check');
+    if (cb) cb.checked = on;
+  }
+  updateSelBadge(mode);
+}
+function toggleSelCard(mode, id) {
+  const s = mode === 'browse' ? state.browseSel : state.searchSel;
+  toggleSel(mode, id, !s.has(id));
+}
+function selectPageAll(mode, on) {
+  const items = mode === 'browse' ? state.browseItems : state.searchItems;
+  const s = mode === 'browse' ? state.browseSel : state.searchSel;
+  items.forEach(it => {
+    if (on) s.add(it.id); else s.delete(it.id);
+    const tile = document.getElementById(`tile-${mode}-${it.id}`);
+    if (tile) {
+      tile.classList.toggle('selected', on);
+      tile.querySelector('.tile-check').checked = on;
+    }
+  });
+  updateSelBadge(mode);
+}
+function updateSelBadge(mode) {
+  const s = mode === 'browse' ? state.browseSel : state.searchSel;
+  const el = document.getElementById(mode + '-sel-cnt');
+  if (el) el.textContent = s.size;
+  document.querySelectorAll('.' + mode + '-sel-cnt').forEach(x => { x.textContent = s.size; });
+}
+
+function getIntInput(id, fallback, minV, maxV) {
+  const el = document.getElementById(id);
+  const n = parseInt(el ? el.value : '', 10);
+  const clamped = Number.isFinite(n) ? Math.max(minV, Math.min(maxV, n)) : fallback;
+  if (el) el.value = String(clamped);
+  return clamped;
+}
+
+function savePagePrefs() {
+  try {
+    localStorage.setItem('picdiet_f_ps', String(getIntInput('f-page-size', 60, 10, 1000)));
+    localStorage.setItem('picdiet_s_lim', String(getIntInput('s-limit', 180, 10, 1000)));
+    localStorage.setItem('picdiet_d_ps', String(getIntInput('d-page-size', 15, 5, 200)));
+  } catch (e) {}
+}
+
+function loadPagePrefs() {
+  try {
+    const f = localStorage.getItem('picdiet_f_ps');
+    const s = localStorage.getItem('picdiet_s_lim');
+    const d = localStorage.getItem('picdiet_d_ps');
+    if (f) document.getElementById('f-page-size').value = f;
+    if (s) document.getElementById('s-limit').value = s;
+    if (d) document.getElementById('d-page-size').value = d;
+  } catch (e) {}
+}
+
+let _prefetchTimer = null;
+function prefetchThumbsInBrowser(ids) {
+  clearTimeout(_prefetchTimer);
+  if (!ids || !ids.length) return;
+  // Wait 600ms so current page's visible images finish first, then silently warm browser cache for next page
+  _prefetchTimer = setTimeout(() => {
+    const batch = ids.slice(0, 36);
+    let idx = 0;
+    const step = () => {
+      if (idx >= batch.length) return;
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = `/api/thumb/${batch[idx++]}`;
+      setTimeout(step, 40);
+    };
+    step();
+  }, 600);
+}
+
+async function loadBrowse(page = 1) {
+  state.browsePage = page;
+  state.browseSel.clear();
+  const pageSize = getIntInput('f-page-size', 60, 10, 1000);
+  const params = new URLSearchParams({
+    category: document.getElementById('f-cat').value,
+    min_score: document.getElementById('f-min').value,
+    max_score: document.getElementById('f-max').value,
+    ext: document.getElementById('f-ext').value,
+    min_mb: document.getElementById('f-min-mb').value,
+    sort: document.getElementById('f-sort').value,
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  try {
+    const data = await api('/api/images?' + params.toString());
+    state.browseItems = data.items;
+    state.browseTotal = data.total_count;
+    state.browseTotalHuman = data.total_human;
+    const summaryHtml =
+      `当前筛选命中 <strong>${data.total_count.toLocaleString()}</strong> 张，共占 <strong>${esc(data.total_human)}</strong>（第 ${data.page} / ${Math.max(1, Math.ceil(data.total_count / data.page_size))} 页，每页 ${data.page_size} 张）`;
+    document.getElementById('browse-summary').innerHTML = summaryHtml;
+    const bSumBot = document.getElementById('browse-summary-bottom');
+    if (bSumBot) bSumBot.innerHTML = summaryHtml;
+    renderGallery('browse', data.items);
+    prefetchThumbsInBrowser(data.next_page_ids || []);
+
+    const totalPages = Math.max(1, Math.ceil(data.total_count / data.page_size));
+    document.getElementById('browse-pager').innerHTML = `
+      <button class="btn" ${page <= 1 ? 'disabled' : ''} onclick="loadBrowse(${page - 1});window.scrollTo({top:0,behavior:'smooth'})">上一页</button>
+      <span style="font-size:13px;color:var(--muted)">第 ${page} / ${totalPages} 页</span>
+      <button class="btn" ${page >= totalPages ? 'disabled' : ''} onclick="loadBrowse(${page + 1});window.scrollTo({top:0,behavior:'smooth'})">下一页</button>
+    `;
+  } catch (err) {
+    toast('❌ 加载失败：' + err.message + '（如刚调大到 >200，请重启一次启动控制台即可生效）', 7000, 'err');
+  }
+}
+
+async function quarantineSelected(mode) {
+  const s = mode === 'browse' ? state.browseSel : state.searchSel;
+  if (!s.size) {
+    toast('请先勾选至少一张图片（点左上角复选框或卡片下方文字区勾选），或点击右侧“一键把当前筛选全部移入隔离区”', 5000, 'err');
+    return;
+  }
+  const ok = await askConfirm(
+    '移入安全隔离区',
+    `确定把选中的 ${s.size} 张图片移入安全隔离区吗？\n\n文件只会移动到隔离区目录，不会直接永久删除，可随时一键撤销。`,
+    `确认移入 (${s.size} 张)`,
+    'danger'
+  );
+  if (!ok) return;
+  toast(`正在把 ${s.size} 张图片移入隔离区...`, 15000);
+  try {
+    const incDup = document.getElementById('browse-inc-dup')?.checked ?? true;
+    const res = await api('/api/ops/quarantine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image_ids: Array.from(s),
+        reason: mode === 'search' ? `search:${document.getElementById('s-query').value}` : `manual:${document.getElementById('f-cat').value}`,
+        include_dup_group: incDup,
+      }),
+    });
+    if (res.errors && res.errors.length) {
+      toast(`移动 ${res.moved} 张，有 ${res.errors.length} 个报错：${res.errors[0]}`, 9000, 'err');
+    } else {
+      toast(`✅ 已安全移入隔离区 ${res.moved} 张（${res.freed_human}），批次：${res.batch_id}`, 4500, 'ok');
+    }
+    // Render next page FIRST (instant!), update dashboard stats asynchronously in background
+    if (mode === 'browse') {
+      await loadBrowse(state.browsePage);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      await runSearch();
+    }
+    loadStats();
+  } catch (err) {
+    toast('❌ 移入隔离区失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function quarantineCurrentFilter() {
+  if (!state.browseTotal) { toast('当前筛选结果为空', 4000, 'err'); return; }
+  const cat = document.getElementById('f-cat').value;
+  const ok = await askConfirm(
+    '批量移入安全隔离区',
+    `确认把当前筛选命中的全部 ${state.browseTotal.toLocaleString()} 张图片（共 ${state.browseTotalHuman}）移入安全隔离区吗？\n\n所有文件只是移动到隔离区目录，可随时在“隔离区 & 一键撤销”里一键还原。`,
+    `确认批量移入 (${state.browseTotal.toLocaleString()} 张)`,
+    'danger'
+  );
+  if (!ok) return;
+  const btn = document.getElementById('btn-quar-filter');
+  const prevTxt = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在移入隔离区...';
+  toast(`正在批量移动 ${state.browseTotal.toLocaleString()} 张图片，请稍候...`, 30000);
+  try {
+    const res = await api('/api/ops/quarantine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        category: cat,
+        min_score: Number(document.getElementById('f-min').value),
+        max_score: Number(document.getElementById('f-max').value),
+        ext: document.getElementById('f-ext').value,
+        min_mb: Number(document.getElementById('f-min-mb').value),
+        reason: `filter:${cat}>=${document.getElementById('f-min').value}`,
+        include_dup_group: document.getElementById('browse-inc-dup').checked,
+      }),
+    });
+    if (res.errors && res.errors.length) {
+      toast(`移动 ${res.moved.toLocaleString()} 张，有 ${res.errors.length} 个报错：${res.errors[0]}`, 9000, 'err');
+    } else {
+      toast(`✅ 批量隔离完成：共移动 ${res.moved.toLocaleString()} 张（${res.freed_human}）`, 5000, 'ok');
+    }
+    await loadBrowse(1);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    loadStats();
+  } catch (err) {
+    toast('❌ 批量移入失败：' + err.message, 8000, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevTxt;
+  }
+}
+
+async function runSearch() {
+  const q = document.getElementById('s-query').value.trim();
+  if (!q) { toast('请输入搜索词'); return; }
+  document.getElementById('search-gallery').innerHTML = '<div class="empty" style="grid-column:1/-1;">正在用本地 GPU 语义检索中...</div>';
+  try {
+    const res = await api('/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: q,
+        min_sim: Number(document.getElementById('s-sim').value),
+        min_mb: Number(document.getElementById('s-min-mb').value),
+        ext: document.getElementById('s-ext').value,
+        sort: document.getElementById('s-sort').value,
+        limit: getIntInput('s-limit', 180, 10, 1000),
+      }),
+    });
+    state.searchItems = res.items;
+    state.searchAllIds = res.all_ids;
+    state.searchSel.clear();
+    document.getElementById('search-strip').style.display = 'flex';
+    document.getElementById('search-strip-bottom').style.display = 'flex';
+    const sSumHtml =
+      `语义搜索 “<strong>${esc(res.query)}</strong>” 耗时 ${res.elapsed_ms}ms · 命中 <strong>${res.total_count.toLocaleString()}</strong> 张（共 <strong>${esc(res.total_human)}</strong>，下方展示前 ${res.items.length} 张）`;
+    document.getElementById('search-summary').innerHTML = sSumHtml;
+    document.getElementById('search-summary-bottom').innerHTML = sSumHtml;
+    renderGallery('search', res.items);
+  } catch (err) {
+    toast('搜索失败：' + err.message);
+  }
+}
+
+async function quarantineSearchAll() {
+  if (!state.searchAllIds.length) { toast('没有匹配的搜索结果', 4000, 'err'); return; }
+  const q = document.getElementById('s-query').value.trim();
+  const ok = await askConfirm(
+    '语义搜索批量移入隔离区',
+    `确定把搜索词 “${q}” 命中的全部 ${state.searchAllIds.length.toLocaleString()} 张图片移入安全隔离区吗？（可随时一键撤销）`,
+    `确认移入 (${state.searchAllIds.length.toLocaleString()} 张)`,
+    'danger'
+  );
+  if (!ok) return;
+  toast(`正在批量移动 ${state.searchAllIds.length.toLocaleString()} 张图片...`, 30000);
+  try {
+    const res = await api('/api/ops/quarantine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image_ids: state.searchAllIds,
+        reason: `search_all:${q}`,
+        include_dup_group: true,
+      }),
+    });
+    if (res.errors && res.errors.length) {
+      toast(`移动 ${res.moved.toLocaleString()} 张，有 ${res.errors.length} 个报错：${res.errors[0]}`, 9000, 'err');
+    } else {
+      toast(`✅ 已安全移入隔离区 ${res.moved.toLocaleString()} 张（${res.freed_human}）`, 6000, 'ok');
+    }
+    await loadStats();
+    await runSearch();
+  } catch (err) {
+    toast('❌ 移入隔离区失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function loadDedup(page = 1) {
+  state.dedupPage = page;
+  const tier = document.getElementById('d-tier').value;
+  const status = document.getElementById('d-status').value;
+  document.getElementById('btn-hl-tier').style.display =
+    (tier === 'exact' || tier === 'strict_visual') && status === 'pending' ? 'inline-flex' : 'none';
+
+  const pageSize = getIntInput('d-page-size', 15, 5, 200);
+  const data = await api(`/api/dedup/groups?tier=${tier}&status=${status}&page=${page}&page_size=${pageSize}`);
+  document.getElementById('dedup-strip').innerHTML = `
+    <div>共 <strong>${data.total_groups.toLocaleString()}</strong> 组 · 同后缀硬链接可省 <strong>${esc(data.same_ext_savable_human)}</strong>（含跨格式共 ${esc(data.total_savable_human)}）</div>
+    <div style="color:var(--muted);font-size:12px;">策略：每组自动保留分辨率 &amp; 画质最高的一张，其余副本替换为 NTFS 硬链接（QQ 不裂图）</div>
+  `;
+
+  const listEl = document.getElementById('dedup-list');
+  if (!data.groups.length) {
+    listEl.innerHTML = '<div class="empty">当前层级下没有待处理的重复组。</div>';
+    document.getElementById('dedup-pager').innerHTML = '';
+    return;
+  }
+
+  listEl.innerHTML = data.groups.map(g => `
+    <div class="dup-group">
+      <div class="dup-head">
+        <div>
+          <strong>重复组 #${g.id}</strong> · ${g.member_count} 张 · 同后缀可省 <strong style="color:#34d399">${esc(g.same_ext_savable_human)}</strong>
+          · 平均相似度 ${(g.avg_sim * 100).toFixed(1)}% · 4×4 格子最大差异 ${(g.max_tile_diff * 100).toFixed(1)}%
+          ${g.has_cross_ext ? '<span class="dup-tag cross" style="margin-left:6px">含跨格式副本</span>' : ''}
+        </div>
+        <div style="display:flex;gap:8px;">
+          ${g.status === 'pending' ? `
+            <button class="btn ok" onclick="hardlinkGroup(${g.id})">硬链接合并本组</button>
+            <button class="btn" onclick="dismissGroup(${g.id})">忽略此组</button>
+          ` : `<span class="pill">${esc(g.status)}</span>`}
+        </div>
+      </div>
+      <div class="dup-members">
+        ${g.members.map(m => {
+          const cls = m.is_keeper ? 'keeper' : (!m.same_ext ? 'cross' : '');
+          const tag = m.is_keeper
+            ? '<span class="dup-tag keep">★ 保留最高画质</span>'
+            : (m.same_ext ? '<span class="dup-tag link">→ 改为硬链接</span>' : '<span class="dup-tag cross">跨格式（默认跳过）</span>');
+          const meta = `${m.rel_path} | ${m.size_human} | ${m.width}×${m.height}`;
+          return `
+            <div class="dup-card ${cls}">
+              <div class="tile-img-wrap" style="aspect-ratio:4/3" data-meta="${esc(meta)}" onclick="openLightbox(${m.id}, this.dataset.meta)">
+                <img loading="lazy" src="/api/thumb/${m.id}" alt="" />
+              </div>
+              <div class="tile-info">
+                <div class="tile-row">${tag}<strong>${esc(m.size_human)}</strong></div>
+                <div class="tile-sub">${m.width}×${m.height} · ${esc(m.ext)} · 相似 ${(m.sim_to_keeper*100).toFixed(1)}%</div>
+                <div class="tile-sub" title="${esc(m.rel_path)}">${esc(m.rel_path)}</div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `).join('');
+
+  const totalPages = Math.max(1, Math.ceil(data.total_groups / data.page_size));
+  document.getElementById('dedup-pager').innerHTML = `
+    <button class="btn" ${page <= 1 ? 'disabled' : ''} onclick="loadDedup(${page - 1})">上一页</button>
+    <span style="font-size:13px;color:var(--muted)">第 ${page} / ${totalPages} 页</span>
+    <button class="btn" ${page >= totalPages ? 'disabled' : ''} onclick="loadDedup(${page + 1})">下一页</button>
+  `;
+}
+
+async function hardlinkGroup(gid) {
+  const sameExt = document.getElementById('d-same-ext').checked;
+  try {
+    const res = await api('/api/ops/hardlink', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ group_ids: [gid], same_ext_only: sameExt }),
+    });
+    if (res.errors && res.errors.length) {
+      toast(`组 #${gid} 替换 ${res.linked} 个，报错：${res.errors[0]}`, 9000, 'err');
+    } else {
+      toast(`✅ 组 #${gid} 完成：硬链接替换 ${res.linked} 个，可省 ${res.freed_human}（跳过跨格式 ${res.skipped_cross_ext}）`, 5000, 'ok');
+    }
+    await loadStats();
+    await loadDedup(state.dedupPage);
+  } catch (err) {
+    toast('❌ 硬链接失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function hardlinkEntireTier() {
+  const tier = document.getElementById('d-tier').value;
+  const sameExt = document.getElementById('d-same-ext').checked;
+  const ok = await askConfirm(
+    'NTFS 硬链接批量合并',
+    `确认对层级 [${tier}] 的全部待处理重复组执行 NTFS 硬链接合并吗？\n\n· 每组保留画质最高的一张\n· 被替换的重复原件会先移入隔离区，随时可一键撤销\n· 同后缀限制：${sameExt ? '开启（推荐）' : '关闭（允许跨格式）'}`,
+    '确认硬链接合并',
+    'ok'
+  );
+  if (!ok) return;
+  toast('正在执行 NTFS 硬链接合并，请稍候...', 30000);
+  try {
+    const res = await api('/api/ops/hardlink', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tier, same_ext_only: sameExt }),
+    });
+    if (res.errors && res.errors.length) {
+      toast(`替换 ${res.linked.toLocaleString()} 个，有 ${res.errors.length} 个报错：${res.errors[0]}`, 9000, 'err');
+    } else {
+      toast(`✅ 硬链接合并完成：替换 ${res.linked.toLocaleString()} 个重复文件，预计释放 ${res.freed_human}`, 6000, 'ok');
+    }
+    await loadStats();
+    await loadDedup(1);
+  } catch (err) {
+    toast('❌ 硬链接合并失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function dismissGroup(gid) {
+  try {
+    await api('/api/ops/dismiss_group', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ group_id: gid }),
+    });
+    await loadDedup(state.dedupPage);
+  } catch (err) {
+    toast('❌ 操作失败：' + err.message, 6000, 'err');
+  }
+}
+
+async function recomputeDedup() {
+  toast('正在后台重新计算重复图分组，请稍候...', 15000);
+  try {
+    const res = await api('/api/ops/recompute_dedup', { method: 'POST' });
+    toast(`✅ 重算完成：精确 ${res.exact_groups} 组 / 严格同图 ${res.strict_groups} 组 / 相似复核 ${res.similar_groups} 组`, 6000, 'ok');
+    await loadStats();
+    await loadDedup(1);
+  } catch (err) {
+    toast('❌ 重算失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function saveQuarantineDir() {
+  const v = document.getElementById('q-dir-input').value.trim();
+  if (!v) { toast('请输入隔离区路径', 4000, 'err'); return; }
+  try {
+    const res = await api('/api/ops/quarantine_config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quarantine_dir: v }),
+    });
+    toast(`✅ 隔离区目录可写并已保存：${res.quarantine_dir}`, 5000, 'ok');
+    await loadStats();
+    await loadBatches();
+  } catch (err) {
+    toast('❌ ' + err.message, 10000, 'err');
+  }
+}
+
+async function loadBatches() {
+  const data = await api('/api/ops/batches');
+  const el = document.getElementById('batches-wrap');
+  if (!data.batches.length) {
+    el.innerHTML = '<div class="empty">还没有任何清理或硬链接操作记录。</div>';
+    return;
+  }
+  el.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>批次 ID</th><th>操作类型</th><th>原因</th><th>文件数</th><th>涉及体积</th><th>状态</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${data.batches.map(b => {
+          const actLabel = b.action === 'hardlink_replace' ? 'NTFS 硬链接替换' : '移入隔离区';
+          const statusTxt = b.active_ops === 0 ? '已全部撤销' : (b.quarantine_exists ? '隔离备份保留中（可撤销）' : '备份已彻底清空（空间已释放）');
+          return `
+            <tr>
+              <td><code>${esc(b.batch_id)}</code></td>
+              <td>${actLabel}</td>
+              <td>${esc(b.reason || '-')}</td>
+              <td>${b.op_count.toLocaleString()}</td>
+              <td><strong>${esc(b.total_human)}</strong></td>
+              <td>${statusTxt}</td>
+              <td style="display:flex;gap:8px;flex-wrap:wrap;">
+                ${b.active_ops > 0 && b.quarantine_exists ? `
+                  <button class="btn ok" onclick="undoBatch('${esc(b.batch_id)}')">一键撤销</button>
+                  <button class="btn danger" onclick="purgeBatch('${esc(b.batch_id)}', '${esc(b.total_human)}')">彻底清空备份释放空间</button>
+                ` : '<span style="color:var(--muted)">—</span>'}
+              </td>
+            </tr>
+          `;
+        }).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+async function undoBatch(batchId) {
+  const ok = await askConfirm(
+    '一键撤销批次',
+    `确定撤销批次 ${batchId}？所有被移动或硬链接的文件都会恢复原状。`,
+    '确认还原',
+    'ok'
+  );
+  if (!ok) return;
+  try {
+    const res = await api(`/api/ops/undo/${encodeURIComponent(batchId)}`, { method: 'POST' });
+    toast(`✅ 撤销完成：已还原 ${res.restored.toLocaleString()} 个文件`, 5000, 'ok');
+    await loadStats();
+    await loadBatches();
+  } catch (err) {
+    toast('❌ 撤销失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function purgeBatch(batchId, humanSize) {
+  const ok = await askConfirm(
+    '⚠️ 彻底清空备份（不可逆）',
+    `即将永久删除隔离区批次 ${batchId} 中的备份文件，真正释放约 ${humanSize} 的 D 盘空间。\n\n请确认你已经检查过 QQ 聊天记录且不再需要撤销这批文件！`,
+    '确认永久清空释放空间',
+    'danger'
+  );
+  if (!ok) return;
+  try {
+    const res = await api(`/api/ops/purge/${encodeURIComponent(batchId)}`, { method: 'POST' });
+    toast(res.purged ? `✅ 已彻底清空 ${batchId}，物理磁盘空间已释放！` : res.message, 6000, 'ok');
+    await loadBatches();
+  } catch (err) {
+    toast('❌ 清空失败：' + err.message, 8000, 'err');
+  }
+}
+
+async function refreshAll() {
+  await loadStats();
+  const activeTab = document.querySelector('nav button.active')?.dataset.tab;
+  if (activeTab === 'browse') await loadBrowse(state.browsePage);
+  if (activeTab === 'dedup') await loadDedup(state.dedupPage);
+  if (activeTab === 'quarantine') await loadBatches();
+}
+
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return `${m} 分 ${s} 秒`;
+  const h = Math.floor(m / 60);
+  return `${h} 小时 ${m % 60} 分`;
+}
+
+let _presetsLoaded = false;
+async function loadPresets() {
+  if (_presetsLoaded) return;
+  try {
+    const data = await api('/api/pipeline/presets');
+    _presetsLoaded = true;
+    const inp = document.getElementById('p-dir');
+    if (!inp.value) inp.value = data.default_dir;
+    document.getElementById('p-presets').innerHTML = data.presets.map(p =>
+      `<span class="chip" data-path="${esc(p.path)}" onclick="document.getElementById('p-dir').value=this.dataset.path">${esc(p.label)}${p.exists ? '' : ' (不存在)'}</span>`
+    ).join('');
+    document.getElementById('scan-accel-pill').textContent = data.model_status && data.model_status.vision_ready
+      ? `引擎：Rust Rayon + ${data.model_status.vision_model} (${data.model_status.vision_backend})`
+      : '引擎：Rust Rayon 多线程（零模型纯去重/大图模式）';
+  } catch (e) {}
+}
+
+let _wasRunning = false;
+let _pollTimer = null;
+
+async function pollPipelineStatus() {
+  try {
+    const p = await api('/api/pipeline/status');
+    renderPipelineStatus(p);
+    if (p.running) {
+      _wasRunning = true;
+      clearTimeout(_pollTimer);
+      _pollTimer = setTimeout(pollPipelineStatus, 1000);
+    } else if (_wasRunning) {
+      _wasRunning = false;
+      await loadStats();
+      if (p.stage === 'done') toast('✅ 扫描分析全部完成！空间大盘和分类数据已自动刷新。', 6000);
+      else if (p.stage === 'cancelled') toast('⏹ 已停止任务，当前进度已保存，随时可继续断点续扫。', 5000);
+      else if (p.stage === 'error') toast('❌ 任务出错：' + p.error, 6000);
+    }
+  } catch (e) {}
+}
+
+function renderPipelineStatus(p) {
+  const mini = document.getElementById('pipe-mini-pill');
+  if (p.running) {
+    mini.style.display = 'inline-block';
+    mini.textContent = p.stage === 'fused_scan_embed'
+      ? `⚡ 扫描中 ${p.percent}% · ${p.img_per_sec} 张/s · 剩 ${fmtDuration(p.eta_sec)}`
+      : `⚡ ${p.stage_label}`;
+  } else {
+    mini.style.display = 'none';
+  }
+
+  document.getElementById('btn-pipe-start').disabled = p.running;
+  document.getElementById('btn-pipe-dedup').disabled = p.running;
+  document.getElementById('btn-pipe-stop').disabled = !p.running;
+
+  document.getElementById('p-stage-title').textContent = `任务状态：${p.stage_label}`;
+  document.getElementById('p-pct-text').textContent = `${p.percent.toFixed(1)}%`;
+  document.getElementById('p-bar').style.width = `${p.percent}%`;
+  document.getElementById('p-found').textContent = `${p.total_found.toLocaleString()} / ${p.skipped.toLocaleString()}`;
+  document.getElementById('p-method').textContent = `枚举方式：${p.enum_method || '—'}`;
+  document.getElementById('p-prog').textContent = `${p.processed.toLocaleString()} / ${p.total_todo.toLocaleString()}`;
+  document.getElementById('p-corrupt').textContent = `损坏跳过：${p.corrupt.toLocaleString()}`;
+  document.getElementById('p-speed').textContent = `${p.img_per_sec.toFixed(1)} 张/秒`;
+  document.getElementById('p-elapsed').textContent = `已耗时：${fmtDuration(p.elapsed_sec)}`;
+  document.getElementById('p-eta').textContent = p.running && p.eta_sec > 0 ? fmtDuration(p.eta_sec) : (p.stage === 'done' ? '已完成' : '—');
+
+  const logEl = document.getElementById('p-logs');
+  if (p.logs && p.logs.length) {
+    logEl.textContent = p.logs.join('\n');
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+}
+
+async function startPipeline(onlyDedup) {
+  const dir = document.getElementById('p-dir').value.trim();
+  const limitVal = document.getElementById('p-limit').value.trim();
+  const body = {
+    target_dir: dir,
+    limit: limitVal ? Number(limitVal) : null,
+    batch_size: Number(document.getElementById('p-batch').value),
+    decode_workers: Number(document.getElementById('p-workers').value),
+    use_everything: document.getElementById('p-ev').checked,
+    run_dedup: onlyDedup ? true : document.getElementById('p-dedup').checked,
+    only_dedup: onlyDedup,
+  };
+  try {
+    const p = await api('/api/pipeline/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    renderPipelineStatus(p);
+    _wasRunning = true;
+    clearTimeout(_pollTimer);
+    _pollTimer = setTimeout(pollPipelineStatus, 800);
+    toast(onlyDedup ? '已启动后台重算重复组...' : '已启动极速融合扫描与 GPU 打标任务！');
+  } catch (err) {
+    toast('启动失败：' + err.message, 5000);
+  }
+}
+
+async function stopPipeline() {
+  try {
+    const res = await api('/api/pipeline/stop', { method: 'POST' });
+    toast(res.message);
+  } catch (err) {
+    toast('停止失败：' + err.message);
+  }
+}
+
+loadPagePrefs();
+loadStats();
+loadPresets();
+pollPipelineStatus();
+</script>
+</body>
+</html>

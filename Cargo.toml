@@ -1,0 +1,37 @@
+[package]
+name = "picdiet"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/zhuxusama/Fxxk-tx-image"
+description = "Ultra-lightweight local AI image cleaner & lossless hardlink deduplicator for QQ, WeChat, Telegram, and large image folders"
+
+[[bin]]
+name = "picdiet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+open = "5"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "directml", "api-24"] }
+rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+walkdir = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

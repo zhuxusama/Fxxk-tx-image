@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+Cargo.lock
+
+# Local runtime data, databases, thumbnails, and quarantine backups (NEVER commit user data!)
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Model weights & runtime DLLs (distributed via GitHub Releases / ModelScope)
+/models/*.onnx
+/models/*.onnx.data
+/models/*.json
+/dist/
+*.dll
+*.dylib
+*.so
+*.zip
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
