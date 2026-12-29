@@ -1,5 +1,7 @@
 use anyhow::{anyhow, Result};
 #[cfg(target_os = "windows")]
+use ort::execution_providers::directml::PerformancePreference;
+#[cfg(target_os = "windows")]
 use ort::execution_providers::DirectMLExecutionProvider;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
@@ -104,10 +106,14 @@ impl VisionEngine {
                     if let Ok(builder) = Session::builder() {
                         if let Ok(mut b) = builder
                             .with_optimization_level(GraphOptimizationLevel::Level3)
+                            .and_then(|b| b.with_memory_pattern(false))
+                            .and_then(|b| b.with_parallel_execution(false))
                             .and_then(|b| {
-                                b.with_execution_providers([
-                                    DirectMLExecutionProvider::default().build(),
-                                ])
+                                b.with_execution_providers([DirectMLExecutionProvider::default()
+                                    .with_performance_preference(
+                                        PerformancePreference::HighPerformance,
+                                    )
+                                    .build()])
                             })
                         {
                             if let Ok(sess) = b.commit_from_file(cand) {
@@ -118,7 +124,7 @@ impl VisionEngine {
                                         .unwrap_or_default()
                                         .to_string_lossy()
                                         .to_string(),
-                                    backend_name: "DirectML GPU".to_string(),
+                                    backend_name: "DirectML 高性能 GPU".to_string(),
                                 });
                             }
                         }
@@ -158,15 +164,26 @@ impl VisionEngine {
         ))
     }
 
-    /// Run batch inference on flattened NCHW float32 tensor (batch, 3, 224, 224) in [-1, 1].
-    /// Returns per-image (top_category, top_score, scores_json, normalized_768d_vec).
-    pub fn infer_batch(
+    /// Run batch inference padded to a fixed batch size so DirectML never recompiles shaders
+    /// when a batch has corrupt images or is the final partial chunk.
+    pub fn infer_batch_padded(
         &self,
-        batch_size: usize,
-        nchw_f32: Vec<f32>,
+        valid_count: usize,
+        fixed_batch: usize,
+        mut nchw_f32: Vec<f32>,
     ) -> Result<Vec<(String, f32, String, Vec<f32>)>> {
+        if valid_count == 0 {
+            return Ok(Vec::new());
+        }
+        let eff_batch = fixed_batch.max(valid_count);
+        let one_len = 3usize * (IMG_SIZE as usize) * (IMG_SIZE as usize);
+        let target_len = eff_batch * one_len;
+        if nchw_f32.len() < target_len {
+            nchw_f32.resize(target_len, 0.0f32);
+        }
+
         let input_tensor = Tensor::from_array((
-            [batch_size, 3usize, IMG_SIZE as usize, IMG_SIZE as usize],
+            [eff_batch, 3usize, IMG_SIZE as usize, IMG_SIZE as usize],
             nchw_f32,
         ))?;
 
@@ -177,9 +194,9 @@ impl VisionEngine {
         let (_e_shape, emb_slice) = outputs["embedding"].try_extract_tensor::<f32>()?;
 
         let n_cls = CATEGORIES.len();
-        let mut results = Vec::with_capacity(batch_size);
+        let mut results = Vec::with_capacity(valid_count);
 
-        for i in 0..batch_size {
+        for i in 0..valid_count {
             let l_row = &logits_slice[i * n_cls..(i + 1) * n_cls];
             let max_l = l_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut probs = vec![0.0f32; n_cls];

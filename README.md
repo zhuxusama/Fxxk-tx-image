@@ -29,9 +29,9 @@
 
 ### 实测数据（124,258 张 / 61.25 GB 真实 QQ 群图基准）
 
-| 指标 | Python + PyTorch CUDA + SigLIP2 | **PicDiet v0.2.0（纯 Rust 原生 GUI + ONNX）** |
+| 指标 | Python + PyTorch CUDA + SigLIP2 | **PicDiet v0.2.1（纯 Rust 原生 GUI + ONNX）** |
 | :--- | :---: | :---: |
-| 主程序架构与体积 | `4,283 MB`（Python + PyTorch + CUDA + 浏览器） | **`9.69 MB`** 纯原生单文件 `picdiet.exe`（零端口/零浏览器） |
+| 主程序架构与体积 | `4,283 MB`（Python + PyTorch + CUDA + 浏览器） | **`9.73 MB`** 纯原生单文件 `picdiet.exe`（零端口/零浏览器） |
 | 完整绿色便携版（含 DirectML + 双视觉模型） | ~`5,747 MB` | **ZIP `29.83 MB`**（解压 `58.65 MB`） |
 | 视觉分类 + 语义向量模型 | `1,464 MB` | **`7.11 MB`**（FP16 GPU）/ **`4.02 MB`**（INT8 CPU） |
 | 可选中文自由搜图插件 | 捆绑在内 | **`127.96 MB`** + `2.68 MB` 裁剪词表（Rust 实测 `19~21 ms`/次） |
@@ -48,9 +48,9 @@
 3. 在 **扫描分析** 页一键点击自动探测到的 QQ / 微信目录，或**直接把任意文件夹拖进窗口**，点击开始扫描。
 4. 在 **空间大盘 / 分类 & 大图清理 / 中文 AI 搜图 / 重复图硬链接 / 隔离区 & 撤销** 完成审核与安全清理。
 
-命令行无头扫描（可选）：
+命令行无头扫描（可选，支持 `--min-kb` 跳过小表情极速扫大图）：
 ```bash
-picdiet --scan "D:\Path\To\Images" --batch-size 64
+picdiet --scan "D:\Path\To\Images" --batch-size 128 --min-kb 200
 ```
 
 ---

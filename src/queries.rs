@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::ai::{probe_model_status, ModelStatus, TextSearchEngine};
-use crate::config::{category_info, AppPaths};
-use crate::db::{dequantize_vec_i8, get_meta, set_meta};
+use crate::config::{category_info, AppPaths, EMB_DIM};
+use crate::db::{get_meta, set_meta};
 
 #[derive(Debug, Clone, Default)]
 pub struct TotalsStat {
@@ -636,9 +636,17 @@ pub fn fetch_operations(conn: &Connection) -> Vec<OpBatchItem> {
     out
 }
 
-pub fn load_embedding_matrix(conn: &Connection) -> (Vec<i64>, Vec<Vec<f32>>) {
+/// Compact contiguous int8 embedding matrix (768 bytes/image = 4x less RAM than f32!).
+/// Even 750,000 images take only ~550 MB RAM instead of 2.3 GB.
+pub struct CompactEmbMatrix {
+    pub ids: Vec<i64>,
+    pub data: Vec<i8>,
+    pub dim: usize,
+}
+
+pub fn load_embedding_matrix(conn: &Connection) -> CompactEmbMatrix {
     let mut ids = Vec::new();
-    let mut vecs = Vec::new();
+    let mut data: Vec<i8> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT e.image_id, e.vec FROM embeddings e
          JOIN images i ON i.id = e.image_id WHERE i.status='active' ORDER BY e.image_id",
@@ -647,19 +655,24 @@ pub fn load_embedding_matrix(conn: &Connection) -> (Vec<i64>, Vec<Vec<f32>>) {
             stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
         {
             for (id, blob) in rows.flatten() {
-                ids.push(id);
-                vecs.push(dequantize_vec_i8(&blob));
+                if blob.len() == EMB_DIM {
+                    ids.push(id);
+                    data.extend(blob.into_iter().map(|b| b as i8));
+                }
             }
         }
     }
-    (ids, vecs)
+    CompactEmbMatrix {
+        ids,
+        data,
+        dim: EMB_DIM,
+    }
 }
 
 pub fn search_images_by_text(
     conn: &Connection,
     engine: &TextSearchEngine,
-    emb_ids: &[i64],
-    emb_vecs: &[Vec<f32>],
+    mat: &CompactEmbMatrix,
     query: &str,
     min_sim: f32,
     min_mb: f64,
@@ -669,12 +682,22 @@ pub fn search_images_by_text(
 ) -> Result<SearchResult> {
     let t0 = Instant::now();
     let q_vec = engine.encode_query(query)?;
+    let dim = mat.dim;
 
-    let mut hits: Vec<(i64, f32)> = emb_ids
+    let mut hits: Vec<(i64, f32)> = mat
+        .ids
         .par_iter()
-        .zip(emb_vecs.par_iter())
-        .filter_map(|(&id, v)| {
-            let s: f32 = v.iter().zip(q_vec.iter()).map(|(a, b)| a * b).sum();
+        .enumerate()
+        .filter_map(|(idx, &id)| {
+            let slice = &mat.data[idx * dim..(idx + 1) * dim];
+            let mut dot_val = 0.0f32;
+            let mut norm_sq = 0.0f32;
+            for (&q, &qv) in slice.iter().zip(q_vec.iter()) {
+                let f = q as f32;
+                dot_val += f * qv;
+                norm_sq += f * f;
+            }
+            let s = dot_val / norm_sq.sqrt().max(1e-6);
             if s >= min_sim {
                 Some((id, s))
             } else {

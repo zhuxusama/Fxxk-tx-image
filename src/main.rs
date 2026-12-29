@@ -38,8 +38,12 @@ struct Cli {
     limit: Option<usize>,
 
     /// Batch size for ONNX vision inference
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 128)]
     batch_size: usize,
+
+    /// Optional minimum file size in KB to scan (e.g. 200 or 500 to skip tiny stickers)
+    #[arg(long, default_value_t = 0)]
+    min_kb: u64,
 }
 
 #[cfg(target_os = "windows")]
@@ -96,6 +100,7 @@ fn main() -> anyhow::Result<()> {
             &target_dir,
             cli.limit,
             cli.batch_size,
+            cli.min_kb,
             true,
             false,
             prog,

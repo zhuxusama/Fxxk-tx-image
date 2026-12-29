@@ -17,8 +17,8 @@ use crate::queries::{
     current_quarantine_dir, fetch_all_pending_dedup_group_ids, fetch_dedup_groups,
     fetch_filtered_ids, fetch_images, fetch_operations, fetch_stats, format_unix_ts,
     load_embedding_matrix, save_quarantine_dir, search_images_by_text, test_quarantine_writable,
-    DashboardStats, DedupPageResult, ImageFilter, ImageItem, ImagePageResult, OpBatchItem,
-    SearchResult,
+    CompactEmbMatrix, DashboardStats, DedupPageResult, ImageFilter, ImageItem, ImagePageResult,
+    OpBatchItem, SearchResult,
 };
 use crate::scanner::{run_scan_pipeline, PipelineProgress};
 use crate::thumbs::{decode_preview_color_image, ThumbManager};
@@ -236,6 +236,7 @@ struct PicDietApp {
     scan_dir: String,
     scan_limit_str: String,
     scan_batch_size: usize,
+    scan_min_kb: u64,
     scan_run_dedup: bool,
     pipe_progress: Arc<RwLock<PipelineProgress>>,
     pipe_stop: Arc<AtomicBool>,
@@ -258,7 +259,7 @@ struct PicDietApp {
     search_result: Option<SearchResult>,
     search_selected: HashSet<i64>,
     text_engine: Arc<Mutex<Option<Arc<TextSearchEngine>>>>,
-    emb_cache: Arc<RwLock<Option<(Vec<i64>, Vec<Vec<f32>>)>>>,
+    emb_cache: Arc<RwLock<Option<CompactEmbMatrix>>>,
 
     // Dedup tab
     dedup_tier: String,
@@ -321,7 +322,8 @@ impl PicDietApp {
             presets,
             scan_dir: default_scan,
             scan_limit_str: String::new(),
-            scan_batch_size: 64,
+            scan_batch_size: 128,
+            scan_min_kb: 0,
             scan_run_dedup: true,
             pipe_progress: Arc::new(RwLock::new(PipelineProgress::default())),
             pipe_stop: Arc::new(AtomicBool::new(false)),
@@ -438,6 +440,7 @@ impl PicDietApp {
         let stop = Arc::clone(&self.pipe_stop);
         let emb_cache = Arc::clone(&self.emb_cache);
         let batch_size = self.scan_batch_size;
+        let min_kb = self.scan_min_kb;
         let run_dedup = self.scan_run_dedup;
         let ctx = self.ctx.clone();
 
@@ -447,6 +450,7 @@ impl PicDietApp {
                 &target,
                 limit,
                 batch_size,
+                min_kb,
                 run_dedup,
                 only_dedup,
                 prog,
@@ -501,9 +505,9 @@ impl PicDietApp {
                     }
                 }
                 let guard = emb_cache.read().unwrap();
-                let (ids, vecs) = guard.as_ref().unwrap();
+                let mat = guard.as_ref().unwrap();
                 search_images_by_text(
-                    &conn, &engine, ids, vecs, &q, min_sim, min_mb, &ext, sort_size, limit,
+                    &conn, &engine, mat, &q, min_sim, min_mb, &ext, sort_size, limit,
                 )
             })();
 
@@ -1021,7 +1025,7 @@ impl PicDietApp {
             ui.add_space(4.0);
         }
 
-        // Bottom hardware status card
+        // Bottom hardware status card (wrap inside ui.vertical so content flows top-to-bottom!)
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             Frame::new()
                 .fill(BG_CARD_ALT)
@@ -1029,39 +1033,41 @@ impl PicDietApp {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let ms = &self.stats.model_status;
-                    ui.label(RichText::new("引擎状态（100% 本地离线）").color(TEXT_MUTED).size(11.0));
-                    ui.add_space(4.0);
-                    if ms.vision_ready {
-                        ui.label(
-                            RichText::new(format!("● 视觉 AI：{}", ms.vision_model))
-                                .color(SUCCESS)
-                                .size(11.5),
-                        );
-                        ui.label(
-                            RichText::new(format!("  加速：{}", ms.vision_backend))
-                                .color(TEXT_MUTED)
-                                .size(11.0),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("● 零模型极速模式")
-                                .color(WARNING)
-                                .size(11.5),
-                        );
-                    }
-                    ui.add_space(2.0);
-                    if ms.text_search_ready {
-                        ui.label(RichText::new("● 中文搜图：已就绪").color(SUCCESS).size(11.5));
-                    } else {
-                        ui.label(RichText::new("○ 中文搜图：未安装插件").color(TEXT_MUTED).size(11.0));
-                    }
-                    ui.add_space(6.0);
-                    if ui.small_button("刷新全部统计").clicked() {
-                        self.refresh_all();
-                        self.show_toast(ToastKind::Info, "已刷新最新数据库统计");
-                    }
+                    ui.vertical(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        let ms = &self.stats.model_status;
+                        ui.label(RichText::new("引擎状态（100% 本地离线）").color(TEXT_MUTED).size(11.0));
+                        ui.add_space(4.0);
+                        if ms.vision_ready {
+                            ui.label(
+                                RichText::new(format!("● 视觉 AI：{}", ms.vision_model))
+                                    .color(SUCCESS)
+                                    .size(11.5),
+                            );
+                            ui.label(
+                                RichText::new(format!("  加速：{}", ms.vision_backend))
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("● 零模型极速模式")
+                                    .color(WARNING)
+                                    .size(11.5),
+                            );
+                        }
+                        ui.add_space(2.0);
+                        if ms.text_search_ready {
+                            ui.label(RichText::new("● 中文搜图：已就绪").color(SUCCESS).size(11.5));
+                        } else {
+                            ui.label(RichText::new("○ 中文搜图：未安装插件").color(TEXT_MUTED).size(11.0));
+                        }
+                        ui.add_space(6.0);
+                        if ui.small_button("刷新全部统计").clicked() {
+                            self.refresh_all();
+                            self.show_toast(ToastKind::Info, "已刷新最新数据库统计");
+                        }
+                    });
                 });
         });
     }
@@ -1360,27 +1366,56 @@ impl PicDietApp {
 
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("推理批大小：");
+                    ui.label("最小扫描体积：");
+                    let min_lbl = match self.scan_min_kb {
+                        0 => "全部图片 (0 KB)",
+                        200 => "≥ 200 KB（跳过海量小表情，快 3~5 倍）",
+                        500 => "≥ 500 KB（极速清大图，先拿回 80% 空间）",
+                        1024 => "≥ 1 MB（只扫超大原图/截图）",
+                        _ => "自定义",
+                    };
+                    egui::ComboBox::from_id_salt("scan_min_kb")
+                        .selected_text(min_lbl)
+                        .width(245.0)
+                        .show_ui(ui, |ui| {
+                            for (kb, lbl) in [
+                                (0u64, "全部图片 (0 KB)"),
+                                (200, "≥ 200 KB（跳过海量小表情，快 3~5 倍）"),
+                                (500, "≥ 500 KB（极速清大图，先拿回 80% 空间）"),
+                                (1024, "≥ 1 MB（只扫超大原图/截图）"),
+                            ] {
+                                ui.selectable_value(&mut self.scan_min_kb, kb, lbl);
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.label("GPU 批大小：");
                     egui::ComboBox::from_id_salt("scan_bs")
                         .selected_text(format!("{}", self.scan_batch_size))
                         .width(72.0)
                         .show_ui(ui, |ui| {
-                            for bs in [32usize, 64, 128] {
+                            for bs in [64usize, 128, 256] {
                                 ui.selectable_value(&mut self.scan_batch_size, bs, format!("{bs}"));
                             }
                         });
 
-                    ui.add_space(12.0);
-                    ui.label("试跑张数上限（留空=全量）：");
+                    ui.add_space(10.0);
+                    ui.label("试跑上限：");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.scan_limit_str)
-                            .desired_width(80.0)
+                            .desired_width(68.0)
                             .hint_text("全部"),
                     );
 
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.scan_run_dedup, "扫描后自动执行三级去重");
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.scan_run_dedup, "扫完自动三级去重");
                 });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("引擎优化：大图从大到小优先扫 · CPU/GPU 双缓冲异步流水线 · 零缩略图写盘（浏览时按需秒开）· 中途随时可优雅停止并续扫")
+                        .color(TEXT_MUTED)
+                        .size(11.5),
+                );
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -2070,83 +2105,88 @@ impl PicDietApp {
                                                 .corner_radius(CornerRadius::same(7))
                                                 .inner_margin(Margin::same(6))
                                                 .show(ui, |ui| {
-                                                    ui.set_width(156.0);
-                                                    let thumb_resp = draw_thumb_box(
-                                                        ui,
-                                                        m.id,
-                                                        &m.path,
-                                                        Vec2::new(144.0, 120.0),
-                                                        &mut self.thumbs,
-                                                    );
-                                                    if thumb_resp.clicked() {
-                                                        let preview_items: Vec<ImageItem> = g
-                                                            .members
-                                                            .iter()
-                                                            .map(|mm| ImageItem {
-                                                                id: mm.id,
-                                                                path: mm.path.clone(),
-                                                                rel_path: mm.rel_path.clone(),
-                                                                ext: mm.ext.clone(),
-                                                                size_bytes: mm.size_bytes,
-                                                                width: mm.width,
-                                                                height: mm.height,
-                                                                is_animated: false,
-                                                                top_category: g.tier.clone(),
-                                                                category_label: if mm.is_keeper {
-                                                                    "保留原图".into()
-                                                                } else {
-                                                                    "重复副本".into()
-                                                                },
-                                                                category_color: if mm.is_keeper {
-                                                                    "#10b981".into()
-                                                                } else {
-                                                                    "#f59e0b".into()
-                                                                },
-                                                                top_score: mm.sim_to_keeper,
-                                                                search_sim: None,
-                                                            })
-                                                            .collect();
-                                                        self.open_preview(preview_items, mi);
-                                                    }
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal(|ui| {
-                                                        if m.is_keeper {
-                                                            badge_pill(ui, "保留原图", SUCCESS);
-                                                        } else if m.same_ext {
-                                                            badge_pill(ui, "将被替换", WARNING);
-                                                        } else {
-                                                            badge_pill(ui, "跨后缀跳过", TEXT_MUTED);
-                                                        }
-                                                        ui.label(
-                                                            RichText::new(m.ext.to_uppercase())
-                                                                .color(TEXT_MUTED)
-                                                                .size(11.0),
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(156.0);
+                                                        ui.set_max_width(156.0);
+                                                        let thumb_resp = draw_thumb_box(
+                                                            ui,
+                                                            m.id,
+                                                            &m.path,
+                                                            Vec2::new(156.0, 122.0),
+                                                            &mut self.thumbs,
                                                         );
-                                                    });
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} · {}×{}",
-                                                            fmt_bytes(m.size_bytes),
-                                                            m.width,
-                                                            m.height
-                                                        ))
-                                                        .size(11.5),
-                                                    );
-                                                    if !m.is_keeper && !self.op_busy && g.tier == "similar_review" {
-                                                        if ui.small_button("单张移入隔离区").clicked() {
-                                                            self.confirm_modal = Some(ConfirmModal {
-                                                                title: "移入隔离区".into(),
-                                                                body: format!("确认将 {} 移入安全隔离区？", m.rel_path),
-                                                                confirm_label: "确认移动".into(),
-                                                                danger: true,
-                                                                action: ConfirmAction::QuarantineIds {
-                                                                    ids: vec![m.id],
-                                                                    reason: "dedup_l3_manual".into(),
-                                                                    include_dup_group: false,
-                                                                },
-                                                            });
+                                                        if thumb_resp.clicked() {
+                                                            let preview_items: Vec<ImageItem> = g
+                                                                .members
+                                                                .iter()
+                                                                .map(|mm| ImageItem {
+                                                                    id: mm.id,
+                                                                    path: mm.path.clone(),
+                                                                    rel_path: mm.rel_path.clone(),
+                                                                    ext: mm.ext.clone(),
+                                                                    size_bytes: mm.size_bytes,
+                                                                    width: mm.width,
+                                                                    height: mm.height,
+                                                                    is_animated: false,
+                                                                    top_category: g.tier.clone(),
+                                                                    category_label: if mm.is_keeper {
+                                                                        "保留原图".into()
+                                                                    } else {
+                                                                        "重复副本".into()
+                                                                    },
+                                                                    category_color: if mm.is_keeper {
+                                                                        "#10b981".into()
+                                                                    } else {
+                                                                        "#f59e0b".into()
+                                                                    },
+                                                                    top_score: mm.sim_to_keeper,
+                                                                    search_sim: None,
+                                                                })
+                                                                .collect();
+                                                            self.open_preview(preview_items, mi);
                                                         }
-                                                    }
+                                                        ui.add_space(5.0);
+                                                        ui.horizontal(|ui| {
+                                                            if m.is_keeper {
+                                                                badge_pill(ui, "保留原图", SUCCESS);
+                                                            } else if m.same_ext {
+                                                                badge_pill(ui, "将被替换", WARNING);
+                                                            } else {
+                                                                badge_pill(ui, "跨后缀跳过", TEXT_MUTED);
+                                                            }
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                ui.label(
+                                                                    RichText::new(m.ext.trim_start_matches('.').to_uppercase())
+                                                                        .color(TEXT_MUTED)
+                                                                        .size(11.0),
+                                                                );
+                                                            });
+                                                        });
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} · {}×{}",
+                                                                fmt_bytes(m.size_bytes),
+                                                                m.width,
+                                                                m.height
+                                                            ))
+                                                            .size(11.5),
+                                                        );
+                                                        if !m.is_keeper && !self.op_busy && g.tier == "similar_review" {
+                                                            if ui.small_button("单张移入隔离区").clicked() {
+                                                                self.confirm_modal = Some(ConfirmModal {
+                                                                    title: "移入隔离区".into(),
+                                                                    body: format!("确认将 {} 移入安全隔离区？", m.rel_path),
+                                                                    confirm_label: "确认移动".into(),
+                                                                    danger: true,
+                                                                    action: ConfirmAction::QuarantineIds {
+                                                                        ids: vec![m.id],
+                                                                        reason: "dedup_l3_manual".into(),
+                                                                        include_dup_group: false,
+                                                                    },
+                                                                });
+                                                            }
+                                                        }
+                                                    });
                                                 });
                                             ui.add_space(6.0);
                                         }
@@ -2620,6 +2660,18 @@ fn draw_thumb_box(
     resp
 }
 
+fn short_cat_badge(key: &str) -> &'static str {
+    match key {
+        "anime" => "动漫",
+        "meme" => "表情包",
+        "screenshot" => "截图",
+        "document" => "文档",
+        "photo" => "照片",
+        "artwork_3d" => "3D立绘",
+        _ => "未分类",
+    }
+}
+
 fn render_image_grid(
     ui: &mut egui::Ui,
     items: &[ImageItem],
@@ -2627,11 +2679,12 @@ fn render_image_grid(
     thumbs: &mut ThumbManager,
     preview_idx: &mut Option<usize>,
 ) {
-    let avail_w = ui.available_width().max(220.0);
-    let min_card_w = 196.0;
+    let avail_w = (ui.available_width() - 8.0).max(220.0);
+    let min_card_w = 205.0;
     let gap = 10.0;
     let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(1.0) as usize;
-    let card_w = (avail_w - gap * (cols.saturating_sub(1) as f32)) / (cols as f32);
+    let card_outer_w = (avail_w - gap * (cols.saturating_sub(1) as f32)) / (cols as f32);
+    let inner_w = (card_outer_w - 18.0).max(140.0);
 
     for (row_idx, chunk) in items.chunks(cols).enumerate() {
         ui.horizontal(|ui| {
@@ -2639,6 +2692,11 @@ fn render_image_grid(
             for (ci, item) in chunk.iter().enumerate() {
                 let global_idx = row_idx * cols + ci;
                 let is_sel = selected.contains(&item.id);
+                let fill = if is_sel {
+                    Color32::from_rgb(46, 26, 38)
+                } else {
+                    BG_CARD
+                };
                 let border = if is_sel {
                     Stroke::new(2.0_f32, DANGER)
                 } else {
@@ -2646,53 +2704,57 @@ fn render_image_grid(
                 };
 
                 Frame::new()
-                    .fill(BG_CARD)
+                    .fill(fill)
                     .stroke(border)
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_width((card_w - 16.0).max(120.0));
-                        let thumb_w = ui.available_width();
-                        let resp = draw_thumb_box(
-                            ui,
-                            item.id,
-                            &item.path,
-                            Vec2::new(thumb_w, 138.0),
-                            thumbs,
-                        );
-                        if resp.clicked() {
-                            *preview_idx = Some(global_idx);
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let mut checked = is_sel;
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked {
-                                    selected.insert(item.id);
-                                } else {
-                                    selected.remove(&item.id);
-                                }
+                        // CRITICAL: explicit vertical layout inside horizontal row so thumb & metadata stack vertically!
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            let resp = draw_thumb_box(
+                                ui,
+                                item.id,
+                                &item.path,
+                                Vec2::new(inner_w, 148.0),
+                                thumbs,
+                            );
+                            if resp.clicked() {
+                                *preview_idx = Some(global_idx);
                             }
-                            let short_cat = item
-                                .category_label
-                                .split('（')
-                                .next()
-                                .unwrap_or(&item.category_label);
-                            badge_pill(ui, short_cat, parse_hex_color(&item.category_color));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(fmt_bytes(item.size_bytes))
-                                        .strong()
-                                        .size(12.0),
-                                );
-                            });
-                        });
 
-                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
+                                let mut checked = is_sel;
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        selected.insert(item.id);
+                                    } else {
+                                        selected.remove(&item.id);
+                                    }
+                                }
+                                badge_pill(
+                                    ui,
+                                    short_cat_badge(&item.top_category),
+                                    parse_hex_color(&item.category_color),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(fmt_bytes(item.size_bytes))
+                                            .strong()
+                                            .size(12.0),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
                                 let meta = if let Some(sim) = item.search_sim {
                                     format!(
-                                        "{} · 匹配 {:.3} · {}×{}",
+                                        "{} · 匹配{:.2} · {}×{}",
                                         item.ext.trim_start_matches('.').to_uppercase(),
                                         sim,
                                         item.width,
@@ -2707,10 +2769,13 @@ fn render_image_grid(
                                         item.top_score * 100.0
                                     )
                                 };
-                            ui.label(RichText::new(meta).color(TEXT_MUTED).size(11.0));
-                            if item.is_animated {
-                                badge_pill(ui, "动图", WARNING);
-                            }
+                                ui.label(RichText::new(meta).color(TEXT_MUTED).size(11.0));
+                                if item.is_animated {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        badge_pill(ui, "动图", WARNING);
+                                    });
+                                }
+                            });
                         });
                     });
             }
