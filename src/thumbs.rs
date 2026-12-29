@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::scanner::{encode_jpeg_thumb, thumb_cache_path, to_white_rgb};
 
@@ -202,10 +203,67 @@ fn decode_thumb_color_image(thumb_dir: &Path, image_id: i64, src_path: &str) -> 
     Some(ColorImage::from_rgb(size, rgb.as_raw()))
 }
 
-/// Decode a higher-resolution preview (max 1600px) for the native lightbox modal.
-pub fn decode_preview_color_image(path: &str) -> Option<ColorImage> {
+pub enum PreviewDecoded {
+    Static(ColorImage),
+    Animated {
+        frames: Vec<(ColorImage, Duration)>,
+        truncated: bool,
+    },
+}
+
+/// Decode preview for the native lightbox:
+/// - Animated GIFs: decodes up to 120 frames (<= 720px) with exact frame delays so GIFs animate smoothly!
+/// - Static images: decodes up to 1600px crisp preview.
+pub fn decode_preview_frames(path: &str) -> Option<PreviewDecoded> {
+    // Sniff first 6 bytes for GIF87a / GIF89a (handles QQ files even if extension is odd)
+    let is_gif = std::fs::File::open(path)
+        .ok()
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut hdr = [0u8; 6];
+            f.read_exact(&mut hdr).ok()?;
+            Some(&hdr == b"GIF87a" || &hdr == b"GIF89a")
+        })
+        .unwrap_or(false);
+
+    if is_gif {
+        if let Ok(file) = std::fs::File::open(path) {
+            let reader = std::io::BufReader::new(file);
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(reader) {
+                use image::AnimationDecoder;
+                let mut frames_out: Vec<(ColorImage, Duration)> = Vec::new();
+                let mut truncated = false;
+                const MAX_GIF_FRAMES: usize = 120;
+
+                for frame_res in dec.into_frames() {
+                    let Ok(frame) = frame_res else { break };
+                    if frames_out.len() >= MAX_GIF_FRAMES {
+                        truncated = true;
+                        break;
+                    }
+                    let (num, den) = frame.delay().numer_denom_ms();
+                    let raw_ms = if den == 0 { 100 } else { (num / den).max(20) };
+                    let delay = Duration::from_millis((raw_ms as u64).clamp(20, 2000));
+                    let dyn_img = image::DynamicImage::ImageRgba8(frame.into_buffer());
+                    let rgb = to_white_rgb(&dyn_img, Some(720));
+                    let size = [rgb.width() as usize, rgb.height() as usize];
+                    frames_out.push((ColorImage::from_rgb(size, rgb.as_raw()), delay));
+                }
+
+                if frames_out.len() > 1 {
+                    return Some(PreviewDecoded::Animated {
+                        frames: frames_out,
+                        truncated,
+                    });
+                } else if let Some((first, _)) = frames_out.into_iter().next() {
+                    return Some(PreviewDecoded::Static(first));
+                }
+            }
+        }
+    }
+
     let im = image::open(path).ok()?;
     let rgb = to_white_rgb(&im, Some(1600));
     let size = [rgb.width() as usize, rgb.height() as usize];
-    Some(ColorImage::from_rgb(size, rgb.as_raw()))
+    Some(PreviewDecoded::Static(ColorImage::from_rgb(size, rgb.as_raw())))
 }

@@ -32,6 +32,9 @@ pub struct PipelineProgress {
     pub processed: usize,
     pub corrupt: usize,
     pub img_per_sec: f64,
+    pub mb_per_sec: f64,
+    pub scanned_gb: f64,
+    pub total_gb: f64,
     pub eta_sec: f64,
     pub elapsed_sec: f64,
     pub error: String,
@@ -54,6 +57,9 @@ impl Default for PipelineProgress {
             processed: 0,
             corrupt: 0,
             img_per_sec: 0.0,
+            mb_per_sec: 0.0,
+            scanned_gb: 0.0,
+            total_gb: 0.0,
             eta_sec: 0.0,
             elapsed_sec: 0.0,
             error: String::new(),
@@ -450,6 +456,54 @@ struct DecodedItem {
 }
 
 fn decode_one(item: &EnumItem, need_sha: bool, need_tensor: bool) -> DecodedItem {
+    // Fast streaming path for giant GIFs when SHA-256 isn't needed:
+    // Reads ONLY the first 2 frames (~200 KB) instead of slurping an entire 22 MB animated GIF!
+    if item.ext == ".gif" && !need_sha {
+        if let Ok(file) = std::fs::File::open(&item.path) {
+            let reader = std::io::BufReader::new(file);
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(reader) {
+                use image::AnimationDecoder;
+                let mut frames = dec.into_frames();
+                if let Some(Ok(first)) = frames.next() {
+                    let has_second = frames.next().is_some();
+                    let im = DynamicImage::ImageRgba8(first.into_buffer());
+                    let (w, h) = im.dimensions();
+                    let r224 = to_white_rgb_exact(&im, IMG_SIZE);
+                    let dhash = compute_dhash_hex(&r224);
+                    let nchw = if need_tensor {
+                        let plane = (IMG_SIZE * IMG_SIZE) as usize;
+                        let mut buf = vec![0.0f32; 3 * plane];
+                        let raw_rgb = r224.as_raw();
+                        for idx in 0..plane {
+                            let base = idx * 3;
+                            buf[idx] = raw_rgb[base] as f32 * (1.0 / 127.5) - 1.0;
+                            buf[plane + idx] = raw_rgb[base + 1] as f32 * (1.0 / 127.5) - 1.0;
+                            buf[2 * plane + idx] = raw_rgb[base + 2] as f32 * (1.0 / 127.5) - 1.0;
+                        }
+                        Some(buf)
+                    } else {
+                        None
+                    };
+                    return DecodedItem {
+                        path_str: item.path_str.clone(),
+                        rel_path: item.rel_path.clone(),
+                        ext: item.ext.clone(),
+                        size_bytes: item.size_bytes,
+                        mtime: item.mtime,
+                        width: w,
+                        height: h,
+                        is_animated: if has_second { 1 } else { 0 },
+                        n_frames: if has_second { 2 } else { 1 },
+                        sha256: None,
+                        dhash: Some(dhash),
+                        nchw,
+                        corrupt: false,
+                    };
+                }
+            }
+        }
+    }
+
     let raw = match std::fs::read(&item.path) {
         Ok(b) => b,
         Err(_) => {
@@ -692,8 +746,8 @@ pub fn run_scan_pipeline(
 
             // Sort BIGGEST images first so top space hogs are ready to clean within minutes!
             todo.sort_unstable_by(|a, b| b.0.size_bytes.cmp(&a.0.size_bytes));
-            let todo_total_gb: f64 = todo.iter().map(|(f, _)| f.size_bytes as f64).sum::<f64>()
-                / (1024.0 * 1024.0 * 1024.0);
+            let todo_total_bytes: u64 = todo.iter().map(|(f, _)| f.size_bytes).sum();
+            let todo_total_gb: f64 = todo_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
             let sha_skipped_pct = if todo.is_empty() {
                 100.0
@@ -962,24 +1016,46 @@ pub fn run_scan_pipeline(
 
                 let el = t_proc.elapsed().as_secs_f64().max(0.001);
                 let ips = processed_now as f64 / el;
-                let eta = (total_todo.saturating_sub(processed_now)) as f64 / ips.max(0.1);
+                let mbps = (scanned_bytes as f64 / (1024.0 * 1024.0)) / el;
                 let done_gb = scanned_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let rem_bytes = todo_total_bytes.saturating_sub(scanned_bytes) as f64;
+                // Because files are sorted BIGGEST FIRST, count-only ETA overestimates 20-30x early on!
+                // Estimate remaining time accurately via byte throughput + minimum small-file overhead (~450 img/s).
+                let bytes_per_sec = (scanned_bytes as f64 / el).max(1.0);
+                let eta_by_bytes = rem_bytes / bytes_per_sec;
+                let rem_cnt = total_todo.saturating_sub(processed_now) as f64;
+                let eta_floor_cnt = rem_cnt / ips.max(380.0);
+                let eta = eta_by_bytes.max(eta_floor_cnt);
+                let vol_pct = if todo_total_bytes > 0 {
+                    (scanned_bytes as f64 / todo_total_bytes as f64) * 100.0
+                } else {
+                    100.0
+                };
+                let cnt_pct = if total_todo > 0 {
+                    (processed_now as f64 / total_todo as f64) * 100.0
+                } else {
+                    100.0
+                };
 
                 let mut p = progress.write().unwrap();
                 p.processed = processed_now;
                 p.corrupt = corrupt_total;
                 p.img_per_sec = (ips * 10.0).round() / 10.0;
+                p.mb_per_sec = (mbps * 10.0).round() / 10.0;
+                p.scanned_gb = (done_gb * 100.0).round() / 100.0;
+                p.total_gb = (todo_total_gb * 100.0).round() / 100.0;
                 p.eta_sec = eta.round();
                 p.elapsed_sec = t_start.elapsed().as_secs_f64();
                 p.percent = if total_todo == 0 {
                     95.0
                 } else {
-                    ((processed_now as f64 / total_todo as f64) * 95.0).min(95.0)
+                    // Blend volume progress & count progress so progress bar reflects real work smoothly
+                    ((vol_pct * 0.65 + cnt_pct * 0.35) * 0.95).min(95.0)
                 };
                 if batch_idx % 4 == 0 || processed_now >= total_todo {
                     p.push_log(format!(
-                        "进度：{processed_now}/{total_todo}（已扫 {done_gb:.2}/{todo_total_gb:.2} GB · {:.1} 张/秒 · 预计剩余 {:.0}s）",
-                        ips, eta
+                        "进度：{processed_now}/{total_todo}（已扫 {done_gb:.2}/{todo_total_gb:.2} GB [{vol_pct:.1}%] · {mbps:.1} MB/秒 · {ips:.1} 张/秒 · 预计剩余 {:.0}s）",
+                        eta
                     ));
                 }
                 batch_idx += 1;

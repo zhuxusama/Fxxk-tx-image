@@ -107,6 +107,17 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Fast UI read connection (skips DDL schema checks so UI never contends with active scan writes).
+pub fn open_db_fast(path: &Path) -> Result<Connection> {
+    if !path.exists() {
+        return open_db(path);
+    }
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(3))?;
+    let _ = conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32768;");
+    Ok(conn)
+}
+
 pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

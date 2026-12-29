@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::ai::TextSearchEngine;
 use crate::config::{detect_image_presets, fmt_bytes, AppPaths, DirPreset, CATEGORIES};
-use crate::db::open_db;
+use crate::db::{open_db, open_db_fast};
 use crate::ops::{hardlink_dedup_groups, quarantine_images, undo_batch};
 use crate::queries::{
     current_quarantine_dir, fetch_all_pending_dedup_group_ids, fetch_dedup_groups,
@@ -21,7 +21,7 @@ use crate::queries::{
     OpBatchItem, SearchResult,
 };
 use crate::scanner::{run_scan_pipeline, PipelineProgress};
-use crate::thumbs::{decode_preview_color_image, ThumbManager};
+use crate::thumbs::{decode_preview_frames, PreviewDecoded, ThumbManager};
 
 // Palette (Slate / Indigo Dark Native Desktop Theme)
 const BG_CANVAS: Color32 = Color32::from_rgb(15, 23, 42);
@@ -91,12 +91,78 @@ struct ConfirmModal {
     action: ConfirmAction,
 }
 
+/// Open a file or directory using the OS default viewer on a background thread.
+/// On Windows, calls Win32 `ShellExecuteW` directly — ZERO `powershell.exe`, ZERO UI freeze,
+/// and 100% immune to `$`, `%`, `[`, `]` special characters in QQ filenames!
+fn open_path_async(path: PathBuf) {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut core::ffi::c_void,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+            let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                ShellExecuteW(
+                    core::ptr::null_mut(),
+                    op.as_ptr(),
+                    file.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    1, // SW_SHOWNORMAL
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = open::that_detached(&path);
+        }
+    });
+}
+
+/// Reveal and select a file inside Windows Explorer / OS file manager on a background thread.
+fn reveal_in_explorer_async(path: PathBuf) {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(path.as_os_str());
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(arg)
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(parent) = path.parent() {
+                let _ = open::that_detached(parent);
+            }
+        }
+    });
+}
+
 struct PreviewModal {
     items: Vec<ImageItem>,
     index: usize,
     loaded_id: i64,
     loading: bool,
-    texture: Option<TextureHandle>,
+    frames: Vec<(TextureHandle, Duration)>,
+    cur_frame: usize,
+    next_frame_at: Instant,
+    paused: bool,
+    truncated: bool,
 }
 
 enum BgEvent {
@@ -108,7 +174,7 @@ enum BgEvent {
     },
     PreviewLoaded {
         id: i64,
-        image: Option<egui::ColorImage>,
+        decoded: Option<PreviewDecoded>,
     },
 }
 
@@ -369,7 +435,7 @@ impl PicDietApp {
     }
 
     fn refresh_all(&mut self) {
-        if let Ok(conn) = open_db(&self.paths.db_path) {
+        if let Ok(conn) = open_db_fast(&self.paths.db_path) {
             self.stats = fetch_stats(&conn, &self.paths);
             if self.quarantine_input.trim().is_empty() {
                 self.quarantine_input = self.stats.quarantine_dir.clone();
@@ -387,7 +453,7 @@ impl PicDietApp {
     }
 
     fn reload_browse(&mut self) {
-        if let Ok(conn) = open_db(&self.paths.db_path) {
+        if let Ok(conn) = open_db_fast(&self.paths.db_path) {
             self.browse_page = fetch_images(&conn, &self.filter);
             self.browse_selected.clear();
             self.thumbs.prewarm_low(&self.browse_page.next_page_prewarm);
@@ -395,7 +461,7 @@ impl PicDietApp {
     }
 
     fn reload_dedup(&mut self) {
-        if let Ok(conn) = open_db(&self.paths.db_path) {
+        if let Ok(conn) = open_db_fast(&self.paths.db_path) {
             self.dedup_data = fetch_dedup_groups(
                 &conn,
                 &self.dedup_tier,
@@ -721,7 +787,11 @@ impl PicDietApp {
             index,
             loaded_id: target_id,
             loading: true,
-            texture: None,
+            frames: Vec::new(),
+            cur_frame: 0,
+            next_frame_at: Instant::now(),
+            paused: false,
+            truncated: false,
         });
         self.spawn_preview_decode(target_id, target_path);
     }
@@ -730,8 +800,8 @@ impl PicDietApp {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let img = decode_preview_color_image(&path);
-            let _ = tx.send(BgEvent::PreviewLoaded { id, image: img });
+            let decoded = decode_preview_frames(&path);
+            let _ = tx.send(BgEvent::PreviewLoaded { id, decoded });
             ctx.request_repaint();
         });
     }
@@ -777,13 +847,39 @@ impl PicDietApp {
                         }
                     }
                 }
-                BgEvent::PreviewLoaded { id, image } => {
+                BgEvent::PreviewLoaded { id, decoded } => {
                     if let Some(ref mut pm) = self.preview_modal {
                         if pm.loaded_id == id {
                             pm.loading = false;
-                            pm.texture = image.map(|ci| {
-                                ctx.load_texture(format!("preview_{id}"), ci, TextureOptions::LINEAR)
-                            });
+                            pm.frames.clear();
+                            pm.cur_frame = 0;
+                            pm.paused = false;
+                            pm.truncated = false;
+                            match decoded {
+                                Some(PreviewDecoded::Static(ci)) => {
+                                    let tex = ctx.load_texture(
+                                        format!("preview_{id}_0"),
+                                        ci,
+                                        TextureOptions::LINEAR,
+                                    );
+                                    pm.frames.push((tex, Duration::from_secs(1)));
+                                }
+                                Some(PreviewDecoded::Animated { frames, truncated }) => {
+                                    pm.truncated = truncated;
+                                    for (fi, (ci, delay)) in frames.into_iter().enumerate() {
+                                        let tex = ctx.load_texture(
+                                            format!("preview_{id}_{fi}"),
+                                            ci,
+                                            TextureOptions::LINEAR,
+                                        );
+                                        pm.frames.push((tex, delay));
+                                    }
+                                    if let Some((_, d0)) = pm.frames.first() {
+                                        pm.next_frame_at = Instant::now() + *d0;
+                                    }
+                                }
+                                None => {}
+                            }
                         }
                     }
                 }
@@ -1444,10 +1540,20 @@ impl PicDietApp {
                             .strong(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let eta_txt = if prog.eta_sec >= 60.0 {
+                            format!("{:.1} 分钟", prog.eta_sec / 60.0)
+                        } else {
+                            format!("{:.0}s", prog.eta_sec)
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{:.1}%  |  {:.1} 张/秒  |  预计剩余 {:.0}s",
-                                prog.percent, prog.img_per_sec, prog.eta_sec
+                                "{:.1}%  |  {:.2}/{:.2} GB  |  {:.1} MB/秒  |  {:.1} 张/秒  |  预计剩余 {}",
+                                prog.percent,
+                                prog.scanned_gb,
+                                prog.total_gb,
+                                prog.mb_per_sec,
+                                prog.img_per_sec,
+                                eta_txt
                             ))
                             .color(if prog.running { ACCENT } else { TEXT_MUTED })
                             .strong(),
@@ -1792,7 +1898,7 @@ impl PicDietApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, "打开 models 目录").clicked() {
-                        let _ = open::that(&self.paths.models_dir);
+                        open_path_async(self.paths.models_dir.clone());
                     }
                     if ui.button("放好后点击重新检测").clicked() {
                         self.refresh_all();
@@ -2261,7 +2367,7 @@ impl PicDietApp {
                     if ui.button("在资源管理器打开").clicked() {
                         let p = PathBuf::from(&self.stats.quarantine_dir);
                         let _ = std::fs::create_dir_all(&p);
-                        let _ = open::that(&p);
+                        open_path_async(p);
                     }
                 });
             });
@@ -2389,6 +2495,21 @@ impl PicDietApp {
             }
         }
 
+        let mut toggle_pause = false;
+        // Advance animated GIF timer cleanly
+        if let Some(ref mut pm) = self.preview_modal {
+            if pm.frames.len() > 1 && !pm.paused {
+                let now = Instant::now();
+                if now >= pm.next_frame_at {
+                    pm.cur_frame = (pm.cur_frame + 1) % pm.frames.len();
+                    let d = pm.frames[pm.cur_frame].1;
+                    pm.next_frame_at = now + d;
+                }
+                let wait = pm.next_frame_at.saturating_duration_since(Instant::now());
+                ctx.request_repaint_after(wait.max(Duration::from_millis(16)));
+            }
+        }
+
         if let Some(ref pm) = self.preview_modal {
             let item = &pm.items[pm.index];
             let screen = ctx.screen_rect().size();
@@ -2402,7 +2523,19 @@ impl PicDietApp {
                 .default_size(win_size)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        badge_pill(ui, &item.category_label, parse_hex_color(&item.category_color));
+                        badge_pill(
+                            ui,
+                            short_cat_badge(&item.top_category),
+                            parse_hex_color(&item.category_color),
+                        );
+                        if pm.frames.len() > 1 {
+                            let f_lbl = if pm.truncated {
+                                format!("动图 {}/{}+", pm.cur_frame + 1, pm.frames.len())
+                            } else {
+                                format!("动图 {}/{}", pm.cur_frame + 1, pm.frames.len())
+                            };
+                            badge_pill(ui, &f_lbl, WARNING);
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "{} · {}×{} · {}",
@@ -2420,8 +2553,17 @@ impl PicDietApp {
                             if !self.op_busy && danger_button(ui, "移入隔离区").clicked() {
                                 quick_quarantine = Some((item.id, item.rel_path.clone()));
                             }
+                            if ui.button("定位文件").clicked() {
+                                reveal_in_explorer_async(PathBuf::from(&item.path));
+                            }
                             if ui.button("用系统查看器打开").clicked() {
-                                let _ = open::that(&item.path);
+                                open_path_async(PathBuf::from(&item.path));
+                            }
+                            if pm.frames.len() > 1 {
+                                let p_lbl = if pm.paused { "继续播放" } else { "暂停动图" };
+                                if ui.button(p_lbl).clicked() {
+                                    toggle_pause = true;
+                                }
                             }
                         });
                     });
@@ -2436,14 +2578,14 @@ impl PicDietApp {
                                 avail,
                                 Layout::centered_and_justified(egui::Direction::TopDown),
                                 |ui| {
-                                    if let Some(ref tex) = pm.texture {
+                                    if let Some((ref tex, _)) = pm.frames.get(pm.cur_frame) {
                                         let ts = tex.size_vec2();
                                         let scale = (avail.x / ts.x.max(1.0))
                                             .min(avail.y / ts.y.max(1.0))
                                             .min(1.0);
                                         ui.image((tex.id(), ts * scale));
                                     } else if pm.loading {
-                                        ui.label(RichText::new("正在解码高清原图...").color(TEXT_MUTED));
+                                        ui.label(RichText::new("正在解码高清原图 / 动图帧...").color(TEXT_MUTED));
                                     } else {
                                         ui.label(RichText::new("无法解码该图片文件").color(DANGER));
                                     }
@@ -2467,6 +2609,15 @@ impl PicDietApp {
                         }
                     });
                 });
+        }
+
+        if toggle_pause {
+            if let Some(ref mut pm) = self.preview_modal {
+                pm.paused = !pm.paused;
+                if !pm.paused {
+                    pm.next_frame_at = Instant::now();
+                }
+            }
         }
 
         if let Some((qid, rel)) = quick_quarantine {
@@ -2497,7 +2648,10 @@ impl PicDietApp {
                     pm.index = new_idx;
                     pm.loaded_id = pm.items[new_idx].id;
                     pm.loading = true;
-                    pm.texture = None;
+                    pm.frames.clear();
+                    pm.cur_frame = 0;
+                    pm.paused = false;
+                    pm.truncated = false;
                     Some((pm.items[new_idx].id, pm.items[new_idx].path.clone()))
                 } else {
                     None
