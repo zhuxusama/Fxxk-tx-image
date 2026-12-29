@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::scanner::{encode_jpeg_thumb, thumb_cache_path, to_white_rgb};
+use crate::scanner::{encode_jpeg_thumb, open_image_by_content, thumb_cache_path, to_white_rgb};
 
 const MAX_CACHED_TEXTURES: usize = 360;
 const WORKER_THREADS: usize = 4;
@@ -191,7 +191,7 @@ fn decode_thumb_color_image(thumb_dir: &Path, image_id: i64, src_path: &str) -> 
         }
     }
 
-    let im = image::open(src_path).ok()?;
+    let im = open_image_by_content(src_path)?;
     let rgb = to_white_rgb(&im, Some(260));
     if let Some(jpeg) = encode_jpeg_thumb(&rgb, 260, 76) {
         if let Some(parent) = cf.parent() {
@@ -262,7 +262,7 @@ pub fn decode_preview_frames(path: &str) -> Option<PreviewDecoded> {
         }
     }
 
-    let im = image::open(path).ok()?;
+    let im = open_image_by_content(path)?;
     let rgb = to_white_rgb(&im, Some(1600));
     let size = [rgb.width() as usize, rgb.height() as usize];
     Some(PreviewDecoded::Static(ColorImage::from_rgb(size, rgb.as_raw())))

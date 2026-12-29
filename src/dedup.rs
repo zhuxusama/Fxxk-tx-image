@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::config::ext_quality_rank;
 use crate::db::dequantize_vec_i8;
-use crate::scanner::to_white_rgb;
+use crate::scanner::{open_image_by_content, to_white_rgb};
 
 const DHASH_MAX_HAMMING: u32 = 4;
 const STRICT_ASPECT_DIFF: f32 = 0.05;
@@ -99,7 +99,7 @@ fn aspect_diff(a: &ImgMeta, b: &ImgMeta) -> f32 {
 }
 
 fn load_64_rgb(path: &str) -> Option<Vec<f32>> {
-    let im = image::open(path).ok()?;
+    let im = open_image_by_content(path)?;
     let rgb = to_white_rgb(&im, Some(128));
     let small = image::imageops::resize(&rgb, 64, 64, FilterType::Triangle);
     let mut out = Vec::with_capacity(64 * 64 * 3);

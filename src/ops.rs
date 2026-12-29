@@ -160,7 +160,12 @@ pub fn quarantine_images(
                 }
                 Err(e) => {
                     if errors.len() < 20 {
-                        errors.push(format!("{rel_path}: {e}"));
+                        let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            "（权限受限或被火绒/杀软拦截修改 QQ 目录，请将 picdiet.exe 加入杀软信任区或以管理员身份运行）"
+                        } else {
+                            ""
+                        };
+                        errors.push(format!("{rel_path}: {e}{hint}"));
                     }
                 }
             }

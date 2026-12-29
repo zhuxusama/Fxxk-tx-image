@@ -97,6 +97,19 @@ pub fn mtime_secs(meta: &std::fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Decode an image by sniffing its actual Magic Bytes first (handles QQ's frequent quirk of saving
+/// PNG/WebP/GIF images under a fake `.jpg` extension!), falling back to extension-based `image::open`.
+pub fn open_image_by_content(path: &str) -> Option<DynamicImage> {
+    if let Ok(reader) = image::ImageReader::open(path) {
+        if let Ok(guessed) = reader.with_guessed_format() {
+            if let Ok(im) = guessed.decode() {
+                return Some(im);
+            }
+        }
+    }
+    image::open(path).ok()
+}
+
 /// Fast single-pass downscale + white-background alpha composite for scanning/thumbnails.
 /// For large images (> 2x target), uses a fast Nearest pre-shrink first (10-30x faster than full Triangle!)
 pub fn to_white_rgb(img: &DynamicImage, max_side: Option<u32>) -> RgbImage {
@@ -1122,4 +1135,28 @@ pub fn run_scan_pipeline(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_png_disguised_with_fake_jpg_extension() {
+        let tmp = std::env::temp_dir().join(format!(
+            "picdiet_fake_jpg_{}.jpg",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let img = RgbImage::from_pixel(16, 12, Rgb([42, 128, 220]));
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&tmp, buf.into_inner()).unwrap();
+
+        let decoded = open_image_by_content(&tmp.to_string_lossy())
+            .expect("must decode PNG bytes even when extension is .jpg");
+        assert_eq!(decoded.dimensions(), (16, 12));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
