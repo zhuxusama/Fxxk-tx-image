@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -132,37 +132,126 @@ pub fn to_white_rgb(img: &DynamicImage, max_side: Option<u32>) -> RgbImage {
     }
 }
 
-/// Fast exact 224x224 RGB conversion specifically for ONNX vision + dHash (single-pass, zero extra buffers!)
+/// Zero-copy-friendly direct bilinear sampler straight to `target x target` RGB8.
+/// Avoids `DynamicImage::resize_exact`'s expensive full-image `Rgba8` conversion/allocation
+/// (a 6000x4000 JPEG would otherwise allocate 96 MB just to shrink to 224x224!).
 fn to_white_rgb_exact(img: &DynamicImage, target: u32) -> RgbImage {
-    let (w, h) = img.dimensions();
-    let pre_cow;
-    let base: &DynamicImage = if w > target * 2 || h > target * 2 {
-        pre_cow = img.resize_exact(target * 2, target * 2, FilterType::Nearest);
-        &pre_cow
-    } else {
-        img
-    };
+    let t = target as usize;
+    let mut out = vec![0u8; t * t * 3];
 
-    let exact_cow;
-    let work: &DynamicImage = if base.width() != target || base.height() != target {
-        exact_cow = base.resize_exact(target, target, FilterType::Triangle);
-        &exact_cow
-    } else {
-        base
-    };
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+            let src = rgb.as_raw();
+            if w == 0 || h == 0 {
+                return RgbImage::new(target, target);
+            }
+            let x_scale = w as f32 / t as f32;
+            let y_scale = h as f32 / t as f32;
+            let x_idx: Vec<usize> = (0..t)
+                .map(|dx| (((dx as f32 + 0.5) * x_scale) as usize).min(w - 1))
+                .collect();
+            let x_idx2: Vec<usize> = (0..t)
+                .map(|dx| (x_idx[dx] + 1).min(w - 1))
+                .collect();
 
+            for dy in 0..t {
+                let sy0 = (((dy as f32 + 0.5) * y_scale) as usize).min(h - 1);
+                let sy1 = (sy0 + 1).min(h - 1);
+                let row0 = sy0 * w * 3;
+                let row1 = sy1 * w * 3;
+                let out_row = dy * t * 3;
+                for dx in 0..t {
+                    let c0 = x_idx[dx] * 3;
+                    let c1 = x_idx2[dx] * 3;
+                    let p00 = row0 + c0;
+                    let p01 = row0 + c1;
+                    let p10 = row1 + c0;
+                    let p11 = row1 + c1;
+                    let o = out_row + dx * 3;
+                    out[o] = ((src[p00] as u16 + src[p01] as u16 + src[p10] as u16 + src[p11] as u16) >> 2) as u8;
+                    out[o + 1] = ((src[p00 + 1] as u16 + src[p01 + 1] as u16 + src[p10 + 1] as u16 + src[p11 + 1] as u16) >> 2) as u8;
+                    out[o + 2] = ((src[p00 + 2] as u16 + src[p01 + 2] as u16 + src[p10 + 2] as u16 + src[p11 + 2] as u16) >> 2) as u8;
+                }
+            }
+            return RgbImage::from_raw(target, target, out).unwrap();
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+            let src = rgba.as_raw();
+            if w == 0 || h == 0 {
+                return RgbImage::new(target, target);
+            }
+            let x_scale = w as f32 / t as f32;
+            let y_scale = h as f32 / t as f32;
+            let x_idx: Vec<usize> = (0..t)
+                .map(|dx| (((dx as f32 + 0.5) * x_scale) as usize).min(w - 1))
+                .collect();
+
+            for dy in 0..t {
+                let sy = (((dy as f32 + 0.5) * y_scale) as usize).min(h - 1);
+                let row = sy * w * 4;
+                let out_row = dy * t * 3;
+                for dx in 0..t {
+                    let p = row + x_idx[dx] * 4;
+                    let a = src[p + 3] as u32;
+                    let o = out_row + dx * 3;
+                    if a == 255 {
+                        out[o] = src[p];
+                        out[o + 1] = src[p + 1];
+                        out[o + 2] = src[p + 2];
+                    } else {
+                        let inv = 255 - a;
+                        out[o] = ((src[p] as u32 * a + 255 * inv) / 255) as u8;
+                        out[o + 1] = ((src[p + 1] as u32 * a + 255 * inv) / 255) as u8;
+                        out[o + 2] = ((src[p + 2] as u32 * a + 255 * inv) / 255) as u8;
+                    }
+                }
+            }
+            return RgbImage::from_raw(target, target, out).unwrap();
+        }
+        DynamicImage::ImageLuma8(gray) => {
+            let (w, h) = (gray.width() as usize, gray.height() as usize);
+            let src = gray.as_raw();
+            if w == 0 || h == 0 {
+                return RgbImage::new(target, target);
+            }
+            let x_scale = w as f32 / t as f32;
+            let y_scale = h as f32 / t as f32;
+            let x_idx: Vec<usize> = (0..t)
+                .map(|dx| (((dx as f32 + 0.5) * x_scale) as usize).min(w - 1))
+                .collect();
+            for dy in 0..t {
+                let sy = (((dy as f32 + 0.5) * y_scale) as usize).min(h - 1);
+                let row = sy * w;
+                let out_row = dy * t * 3;
+                for dx in 0..t {
+                    let v = src[row + x_idx[dx]];
+                    let o = out_row + dx * 3;
+                    out[o] = v;
+                    out[o + 1] = v;
+                    out[o + 2] = v;
+                }
+            }
+            return RgbImage::from_raw(target, target, out).unwrap();
+        }
+        _ => {}
+    }
+
+    // Fallback for uncommon pixel formats (16-bit PNG, LA8, etc.)
+    let work = img.resize_exact(target, target, FilterType::Triangle);
     if work.color().has_alpha() {
         let rgba = work.to_rgba8();
-        let mut out = RgbImage::new(target, target);
+        let mut fallback = RgbImage::new(target, target);
         for (x, y, px) in rgba.enumerate_pixels() {
             let a = px[3] as u32;
             let inv = 255 - a;
             let r = ((px[0] as u32 * a + 255 * inv) / 255) as u8;
             let g = ((px[1] as u32 * a + 255 * inv) / 255) as u8;
             let b = ((px[2] as u32 * a + 255 * inv) / 255) as u8;
-            out.put_pixel(x, y, Rgb([r, g, b]));
+            fallback.put_pixel(x, y, Rgb([r, g, b]));
         }
-        out
+        fallback
     } else {
         work.to_rgb8()
     }
@@ -639,47 +728,107 @@ pub fn run_scan_pipeline(
             let bs = batch_size.clamp(32, 256);
             let total_todo = todo.len();
 
-            // Double-buffered Producer-Consumer pipeline:
-            // Producer decodes batches N+1..N+3 on all CPU cores via Rayon WHILE GPU infers batch N!
-            let (tx_batch, rx_batch) = std::sync::mpsc::sync_channel::<PreppedBatch>(3);
+            // Continuous Streaming Multi-Thread Decoder Pool (ZERO per-chunk straggler barriers!):
+            // All CPU decoder workers pull items lock-free via AtomicUsize and push immediately into
+            // a batcher thread that feeds fixed-size GPU batches continuously!
+            let (tx_batch, rx_batch) = std::sync::mpsc::sync_channel::<PreppedBatch>(4);
             let stop_prod = Arc::clone(&stop);
             let producer = std::thread::spawn(move || {
-                for chunk in todo.chunks(bs) {
+                let total_items = todo.len();
+                if total_items == 0 {
+                    return;
+                }
+                let todo_arc = Arc::new(todo);
+                let next_idx = Arc::new(AtomicUsize::new(0));
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 16);
+                let (tx_item, rx_item) = std::sync::mpsc::sync_channel::<DecodedItem>(bs * 4);
+
+                let mut workers = Vec::with_capacity(n_workers);
+                for _ in 0..n_workers {
+                    let todo_c = Arc::clone(&todo_arc);
+                    let idx_c = Arc::clone(&next_idx);
+                    let stop_c = Arc::clone(&stop_prod);
+                    let tx_c = tx_item.clone();
+                    workers.push(std::thread::spawn(move || loop {
+                        if stop_c.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = idx_c.fetch_add(1, Ordering::Relaxed);
+                        if i >= todo_c.len() {
+                            break;
+                        }
+                        let (ref it, need_sha) = todo_c[i];
+                        let dec = decode_one(it, need_sha, need_tensor);
+                        if tx_c.send(dec).is_err() {
+                            break;
+                        }
+                    }));
+                }
+                drop(tx_item);
+
+                let one_len = 3usize * (IMG_SIZE as usize) * (IMG_SIZE as usize);
+                let mut decoded: Vec<DecodedItem> = Vec::with_capacity(bs);
+                let mut valid_indices: Vec<usize> = Vec::with_capacity(bs);
+                let mut batch_tensor: Vec<f32> = if need_tensor {
+                    Vec::with_capacity(bs * one_len)
+                } else {
+                    Vec::new()
+                };
+                let mut corrupt_inc = 0usize;
+
+                while let Ok(d) = rx_item.recv() {
                     if stop_prod.load(Ordering::Relaxed) {
                         break;
                     }
-                    let decoded: Vec<DecodedItem> = chunk
-                        .par_iter()
-                        .map(|(it, need_sha)| decode_one(it, *need_sha, need_tensor))
-                        .collect();
-
-                    let mut valid_indices: Vec<usize> = Vec::with_capacity(decoded.len());
-                    let mut batch_tensor: Vec<f32> = Vec::new();
-                    if need_tensor {
-                        batch_tensor.reserve(bs * 3 * (IMG_SIZE * IMG_SIZE) as usize);
-                    }
-                    let mut corrupt_inc = 0usize;
-                    for (idx, d) in decoded.iter().enumerate() {
-                        if d.corrupt {
-                            corrupt_inc += 1;
-                        } else {
-                            valid_indices.push(idx);
-                            if let Some(ref t) = d.nchw {
-                                batch_tensor.extend_from_slice(t);
-                            }
+                    let idx = decoded.len();
+                    if d.corrupt {
+                        corrupt_inc += 1;
+                    } else {
+                        valid_indices.push(idx);
+                        if let Some(ref t) = d.nchw {
+                            batch_tensor.extend_from_slice(t);
                         }
                     }
+                    decoded.push(d);
 
-                    let pkt = PreppedBatch {
+                    if valid_indices.len() >= bs || decoded.len() >= bs * 2 {
+                        let pkt = PreppedBatch {
+                            raw_count: decoded.len(),
+                            decoded,
+                            valid_indices,
+                            batch_tensor,
+                            corrupt_inc,
+                        };
+                        decoded = Vec::with_capacity(bs);
+                        valid_indices = Vec::with_capacity(bs);
+                        batch_tensor = if need_tensor {
+                            Vec::with_capacity(bs * one_len)
+                        } else {
+                            Vec::new()
+                        };
+                        corrupt_inc = 0;
+                        if tx_batch.send(pkt).is_err() {
+                            break;
+                        }
+                    }
+                }
+
+                if !decoded.is_empty() && !stop_prod.load(Ordering::Relaxed) {
+                    let _ = tx_batch.send(PreppedBatch {
                         raw_count: decoded.len(),
                         decoded,
                         valid_indices,
                         batch_tensor,
                         corrupt_inc,
-                    };
-                    if tx_batch.send(pkt).is_err() {
-                        break;
-                    }
+                    });
+                }
+
+                drop(rx_item);
+                for w in workers {
+                    let _ = w.join();
                 }
             });
 
