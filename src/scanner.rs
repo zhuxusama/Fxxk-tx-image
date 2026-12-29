@@ -16,7 +16,7 @@ use walkdir::WalkDir;
 use crate::ai::VisionEngine;
 use crate::config::{is_supported_ext, AppPaths, IMG_SIZE};
 use crate::db::{open_db, quantize_vec_i8, set_meta};
-use crate::dedup::run_deduplication;
+use crate::dedup::run_deduplication_with_progress;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PipelineProgress {
@@ -1090,21 +1090,37 @@ pub fn run_scan_pipeline(
             }
         }
 
-        if run_dedup_after && !stop.load(Ordering::Relaxed) {
+        if (run_dedup_after || only_dedup) && !stop.load(Ordering::Relaxed) {
+            let (pct_base, pct_span) = if only_dedup { (0.0, 100.0) } else { (95.0, 5.0) };
             {
                 let mut p = progress.write().unwrap();
                 p.stage = "dedup".into();
                 p.stage_label = "三级视觉去重 + 4×4 格子防换字校验中...".into();
-                p.percent = 96.0;
-                p.push_log("开始 Stage 3 三级去重分析...");
+                p.percent = pct_base;
+                p.push_log("开始 Stage 3 三级去重分析（流式低内存加速引擎）...");
             }
-            let summary = run_deduplication(&mut conn)?;
+            let summary = run_deduplication_with_progress(
+                &mut conn,
+                Some(&progress),
+                Some(stop.as_ref()),
+                pct_base,
+                pct_span,
+            )?;
+            if stop.load(Ordering::Relaxed) {
+                let mut p = progress.write().unwrap();
+                p.stage = "cancelled".into();
+                p.stage_label = "已优雅停止去重（原数据库安全未损坏）".into();
+                p.running = false;
+                p.push_log("收到停止指令，已安全中断 Stage 3 去重。");
+                return Ok(());
+            }
             {
                 let mut p = progress.write().unwrap();
                 p.dedup_summary = serde_json::to_value(&summary).unwrap_or_default();
                 p.push_log(format!(
-                    "去重完成：L1 精确 {} 组 | L2 严格同图 {} 组（同后缀可省 {:.2} MB）| L3 相似复核 {} 组（耗时 {:.2}s）",
+                    "去重完成：L1 精确 {} 组（可省 {:.2} MB）| L2 严格同图 {} 组（同后缀可省 {:.2} MB）| L3 相似复核 {} 组（耗时 {:.2}s）",
                     summary.exact_groups,
+                    summary.exact_savable_mb,
                     summary.strict_groups,
                     summary.strict_same_ext_savable_mb,
                     summary.similar_groups,

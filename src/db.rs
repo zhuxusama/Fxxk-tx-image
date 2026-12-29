@@ -144,6 +144,7 @@ pub fn quantize_vec_i8(vec: &[f32]) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)]
 pub fn dequantize_vec_i8(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut norm_sq = 0.0f32;

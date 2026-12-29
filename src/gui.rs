@@ -582,7 +582,7 @@ impl PicDietApp {
         let emb_cache = Arc::clone(&self.emb_cache);
         let batch_size = self.scan_batch_size;
         let min_kb = self.scan_min_kb;
-        let run_dedup = self.scan_run_dedup;
+        let run_dedup = only_dedup || self.scan_run_dedup;
         let ctx = self.ctx.clone();
 
         std::thread::spawn(move || {
@@ -2240,6 +2240,16 @@ impl PicDietApp {
                         tier_changed = true;
                     }
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let running = self.pipe_progress.read().unwrap().running;
+                    if ui
+                        .add_enabled(!running, egui::Button::new("仅运行三级去重（秒读已扫图库）"))
+                        .clicked()
+                    {
+                        self.active_tab = ActiveTab::Scan;
+                        self.start_scan(true);
+                    }
+                });
             });
             ui.add_space(8.0);
 

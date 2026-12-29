@@ -33,6 +33,10 @@ struct Cli {
     #[arg(long)]
     scan: Option<PathBuf>,
 
+    /// Optional headless CLI standalone Stage-3 deduplication mode (runs on existing SQLite DB and exits)
+    #[arg(long, default_value_t = false)]
+    dedup: bool,
+
     /// Limit images when running --scan
     #[arg(long)]
     limit: Option<usize>,
@@ -65,6 +69,31 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     let paths = AppPaths::discover();
+
+    if cli.dedup {
+        println!("================================================================");
+        println!(
+            "  PicDiet v{} — Stage 3 Turbo Deduplication (CLI Mode)",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("  Database  : {}", paths.db_path.display());
+        println!("================================================================");
+        let mut conn = db::open_db(&paths.db_path)?;
+        let stop = AtomicBool::new(false);
+        let summary = dedup::run_deduplication_with_progress(&mut conn, None, Some(&stop), 0.0, 100.0)?;
+        println!(
+            "DONE: L1 exact={} ({:.2} MB) | L2 strict={} (same_ext={:.2} MB, total={:.2} MB) | L3 similar={} ({:.2} MB) | elapsed={:.2}s",
+            summary.exact_groups,
+            summary.exact_savable_mb,
+            summary.strict_groups,
+            summary.strict_same_ext_savable_mb,
+            summary.strict_savable_mb,
+            summary.similar_groups,
+            summary.similar_savable_mb,
+            summary.elapsed_sec
+        );
+        return Ok(());
+    }
 
     if let Some(target_dir) = cli.scan {
         let mstatus = probe_model_status(&paths);
