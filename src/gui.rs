@@ -92,14 +92,19 @@ struct ConfirmModal {
 }
 
 /// Open a file or directory using the OS default viewer on a background thread.
-/// On Windows, calls Win32 `ShellExecuteW` directly — ZERO `powershell.exe`, ZERO UI freeze,
-/// and 100% immune to `$`, `%`, `[`, `]` special characters in QQ filenames!
+/// On Windows, initializes COM STA + calls Win32 `ShellExecuteW` directly — ZERO `powershell.exe`,
+/// ZERO UI freeze, and 100% immune to `$`, `%`, `[`, `]`, `{`, `}` in QQ filenames!
 fn open_path_async(path: PathBuf) {
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
         {
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_coinit: u32) -> i32;
+                fn CoUninitialize();
+            }
             #[link(name = "shell32")]
             extern "system" {
                 fn ShellExecuteW(
@@ -114,6 +119,8 @@ fn open_path_async(path: PathBuf) {
             let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
             let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             unsafe {
+                // COINIT_APARTMENTTHREADED (0x2) | COINIT_DISABLE_OLE1DDE (0x4)
+                let hr = CoInitializeEx(core::ptr::null_mut(), 0x2 | 0x4);
                 ShellExecuteW(
                     core::ptr::null_mut(),
                     op.as_ptr(),
@@ -122,6 +129,9 @@ fn open_path_async(path: PathBuf) {
                     core::ptr::null(),
                     1, // SW_SHOWNORMAL
                 );
+                if hr >= 0 {
+                    CoUninitialize();
+                }
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -131,18 +141,49 @@ fn open_path_async(path: PathBuf) {
     });
 }
 
-/// Reveal and select a file inside Windows Explorer / OS file manager on a background thread.
+/// Reveal and highlight a file inside Windows Explorer using official Win32 `SHOpenFolderAndSelectItems`.
+/// Never spawns `explorer.exe` with `CREATE_NO_WINDOW` (which causes 0xc0000142) and never breaks on
+/// spaces, commas, `$`, `{`, `}`, `[`, `]`, `%` in QQ filenames!
 fn reveal_in_explorer_async(path: PathBuf) {
     std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            let mut arg = std::ffi::OsString::from("/select,");
-            arg.push(path.as_os_str());
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(arg)
-                .creation_flags(0x0800_0000)
-                .spawn();
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_coinit: u32) -> i32;
+                fn CoUninitialize();
+            }
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ILCreateFromPathW(psz_path: *const u16) -> *mut core::ffi::c_void;
+                fn ILFree(pidl: *mut core::ffi::c_void);
+                fn SHOpenFolderAndSelectItems(
+                    pidl_folder: *const core::ffi::c_void,
+                    cidl: u32,
+                    apidl: *const *const core::ffi::c_void,
+                    dw_flags: u32,
+                ) -> i32;
+            }
+            // Normalize forward slashes to backslashes for Windows Shell PIDL resolution
+            let norm = path.to_string_lossy().replace('/', "\\");
+            let wide: Vec<u16> = std::ffi::OsStr::new(&norm)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            unsafe {
+                let hr = CoInitializeEx(core::ptr::null_mut(), 0x2 | 0x4);
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if !pidl.is_null() {
+                    SHOpenFolderAndSelectItems(pidl, 0, core::ptr::null(), 0);
+                    ILFree(pidl);
+                } else if let Some(parent) = path.parent() {
+                    open_path_async(parent.to_path_buf());
+                }
+                if hr >= 0 {
+                    CoUninitialize();
+                }
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
