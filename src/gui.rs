@@ -13,8 +13,8 @@ use crate::ai::TextSearchEngine;
 use crate::config::{detect_image_presets, fmt_bytes, AppPaths, DirPreset, CATEGORIES};
 use crate::db::{open_db, open_db_fast};
 use crate::ops::{
-    hardlink_dedup_groups, purge_all_quarantine, purge_quarantine_batch, quarantine_images,
-    scan_quarantine_disk_info, undo_batch, QuarantineDiskInfo,
+    delete_images_directly, hardlink_dedup_groups, purge_all_quarantine, purge_quarantine_batch,
+    quarantine_images, scan_quarantine_disk_info, undo_batch, OpProgress, QuarantineDiskInfo,
 };
 use crate::queries::{
     current_quarantine_dir, fetch_all_pending_dedup_group_ids, fetch_dedup_groups,
@@ -70,6 +70,14 @@ enum ConfirmAction {
         include_dup_group: bool,
     },
     QuarantineFiltered {
+        filter: ImageFilter,
+        include_dup_group: bool,
+    },
+    DirectDeleteIds {
+        ids: Vec<i64>,
+        include_dup_group: bool,
+    },
+    DirectDeleteFiltered {
         filter: ImageFilter,
         include_dup_group: bool,
     },
@@ -399,6 +407,8 @@ struct PicDietApp {
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
     op_busy: bool,
+    op_progress: Arc<RwLock<OpProgress>>,
+    op_stop: Arc<AtomicBool>,
 
     // Overlays
     toast: Option<ToastMsg>,
@@ -479,6 +489,8 @@ impl PicDietApp {
             bg_tx,
             bg_rx,
             op_busy: false,
+            op_progress: Arc::new(RwLock::new(OpProgress::default())),
+            op_stop: Arc::new(AtomicBool::new(false)),
             toast: None,
             confirm_modal: None,
             preview_modal: None,
@@ -663,8 +675,22 @@ impl PicDietApp {
             return;
         }
         self.op_busy = true;
+        self.op_stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.op_progress.write().unwrap();
+            *g = OpProgress {
+                active: true,
+                label: "正在启动后台文件任务...".into(),
+                done: 0,
+                total: 0,
+                freed_bytes: 0,
+                speed_per_sec: 0.0,
+            };
+        }
         let paths = self.paths.clone();
         let emb_cache = Arc::clone(&self.emb_cache);
+        let op_prog = Arc::clone(&self.op_progress);
+        let op_stop = Arc::clone(&self.op_stop);
         let tx = self.bg_tx.clone();
         let ctx = self.ctx.clone();
 
@@ -675,21 +701,30 @@ impl PicDietApp {
                     message: format!("打开数据库失败：{e}"),
                     refresh_all: false,
                 },
-                Ok(conn) => {
+                Ok(mut conn) => {
                     let q_dir = current_quarantine_dir(&conn, &paths);
                     match action {
                         ConfirmAction::QuarantineIds {
                             ids,
                             reason,
                             include_dup_group,
-                        } => match quarantine_images(&conn, &ids, &q_dir, &reason, include_dup_group) {
+                        } => match quarantine_images(
+                            &mut conn,
+                            &ids,
+                            &q_dir,
+                            &reason,
+                            include_dup_group,
+                            Some(&op_prog),
+                            Some(op_stop.as_ref()),
+                        ) {
                             Ok(r) => {
                                 *emb_cache.write().unwrap() = None;
+                                let stop_note = if r.stopped_early { "（已中途停止）" } else { "" };
                                 if r.errors.is_empty() {
                                     BgEvent::OpDone {
                                         ok: true,
                                         message: format!(
-                                            "已安全移入隔离区 {} 张（含同组扩展共 {} 张），释放 {}",
+                                            "已安全移入隔离区 {} 张（含同组扩展共 {} 张），释放 {}{stop_note}",
                                             r.moved, r.expanded, r.freed_human
                                         ),
                                         refresh_all: true,
@@ -698,7 +733,7 @@ impl PicDietApp {
                                     BgEvent::OpDone {
                                         ok: r.moved > 0,
                                         message: format!(
-                                            "移动 {} 张（释放 {}），有 {} 个错误：{}",
+                                            "移动 {} 张（释放 {}），有 {} 个错误：{}{stop_note}",
                                             r.moved,
                                             r.freed_human,
                                             r.errors.len(),
@@ -718,21 +753,30 @@ impl PicDietApp {
                             filter,
                             include_dup_group,
                         } => {
-                            let ids = fetch_filtered_ids(&conn, &filter, 50_000);
+                            let ids = fetch_filtered_ids(&conn, &filter, 2_000_000);
                             let reason = format!("filter:{}", filter.category);
-                            match quarantine_images(&conn, &ids, &q_dir, &reason, include_dup_group) {
+                            match quarantine_images(
+                                &mut conn,
+                                &ids,
+                                &q_dir,
+                                &reason,
+                                include_dup_group,
+                                Some(&op_prog),
+                                Some(op_stop.as_ref()),
+                            ) {
                                 Ok(r) => {
                                     *emb_cache.write().unwrap() = None;
+                                    let stop_note = if r.stopped_early { "（已中途停止）" } else { "" };
                                     BgEvent::OpDone {
                                         ok: r.errors.is_empty() || r.moved > 0,
                                         message: if r.errors.is_empty() {
                                             format!(
-                                                "已按筛选安全移入隔离区 {} 张，释放 {}",
+                                                "已按筛选安全移入隔离区 {} 张，释放 {}{stop_note}",
                                                 r.moved, r.freed_human
                                             )
                                         } else {
                                             format!(
-                                                "移动 {} 张（释放 {}），{} 个报错：{}",
+                                                "移动 {} 张（释放 {}），{} 个报错：{}{stop_note}",
                                                 r.moved,
                                                 r.freed_human,
                                                 r.errors.len(),
@@ -749,22 +793,119 @@ impl PicDietApp {
                                 },
                             }
                         }
+                        ConfirmAction::DirectDeleteIds {
+                            ids,
+                            include_dup_group,
+                        } => match delete_images_directly(
+                            &mut conn,
+                            &ids,
+                            include_dup_group,
+                            Some(&op_prog),
+                            Some(op_stop.as_ref()),
+                        ) {
+                            Ok(r) => {
+                                *emb_cache.write().unwrap() = None;
+                                let fps = if r.elapsed_sec > 0.001 {
+                                    (r.deleted as f64 / r.elapsed_sec).round() as usize
+                                } else {
+                                    r.deleted
+                                };
+                                let stop_note = if r.stopped_early { "（已中途停止）" } else { "" };
+                                BgEvent::OpDone {
+                                    ok: r.errors.is_empty() || r.deleted > 0,
+                                    message: if r.errors.is_empty() {
+                                        format!(
+                                            "极速直删完成：已永久删除 {} 张（跳过隔离区），真实释放 {}（耗时 {:.2}s，{} 张/秒）{stop_note}",
+                                            r.deleted, r.freed_human, r.elapsed_sec, fps
+                                        )
+                                    } else {
+                                        format!(
+                                            "已直删 {} 张（释放 {}），{} 个报错：{}{stop_note}",
+                                            r.deleted,
+                                            r.freed_human,
+                                            r.errors.len(),
+                                            r.errors[0]
+                                        )
+                                    },
+                                    refresh_all: true,
+                                }
+                            }
+                            Err(e) => BgEvent::OpDone {
+                                ok: false,
+                                message: format!("直接彻底删除失败：{e}"),
+                                refresh_all: false,
+                            },
+                        },
+                        ConfirmAction::DirectDeleteFiltered {
+                            filter,
+                            include_dup_group,
+                        } => {
+                            let ids = fetch_filtered_ids(&conn, &filter, 2_000_000);
+                            match delete_images_directly(
+                                &mut conn,
+                                &ids,
+                                include_dup_group,
+                                Some(&op_prog),
+                                Some(op_stop.as_ref()),
+                            ) {
+                                Ok(r) => {
+                                    *emb_cache.write().unwrap() = None;
+                                    let fps = if r.elapsed_sec > 0.001 {
+                                        (r.deleted as f64 / r.elapsed_sec).round() as usize
+                                    } else {
+                                        r.deleted
+                                    };
+                                    let stop_note = if r.stopped_early { "（已中途停止）" } else { "" };
+                                    BgEvent::OpDone {
+                                        ok: r.errors.is_empty() || r.deleted > 0,
+                                        message: if r.errors.is_empty() {
+                                            format!(
+                                                "整类极速直删完成：已永久删除 {} 张（跳过隔离区），真实释放 {}（耗时 {:.2}s，{} 张/秒）{stop_note}",
+                                                r.deleted, r.freed_human, r.elapsed_sec, fps
+                                            )
+                                        } else {
+                                            format!(
+                                                "已直删 {} 张（释放 {}），{} 个报错：{}{stop_note}",
+                                                r.deleted,
+                                                r.freed_human,
+                                                r.errors.len(),
+                                                r.errors[0]
+                                            )
+                                        },
+                                        refresh_all: true,
+                                    }
+                                }
+                                Err(e) => BgEvent::OpDone {
+                                    ok: false,
+                                    message: format!("整类极速直删失败：{e}"),
+                                    refresh_all: false,
+                                },
+                            }
+                        }
                         ConfirmAction::HardlinkGroups {
                             group_ids,
                             same_ext_only,
-                        } => match hardlink_dedup_groups(&conn, &group_ids, &q_dir, same_ext_only) {
+                        } => match hardlink_dedup_groups(
+                            &mut conn,
+                            &group_ids,
+                            &q_dir,
+                            same_ext_only,
+                            Some(&op_prog),
+                            Some(op_stop.as_ref()),
+                        ) {
                             Ok(r) => {
                                 *emb_cache.write().unwrap() = None;
+                                let stop_note = if r.stopped_early { "（已中途停止）" } else { "" };
                                 BgEvent::OpDone {
                                     ok: r.errors.is_empty() || r.linked > 0,
                                     message: if r.errors.is_empty() {
                                         format!(
-                                            "硬链接替换完成：{} 个重复副本已无损占位（跳过跨后缀 {} 个），释放 {}",
+                                            "硬链接替换完成：{} 个重复副本已无损占位（跳过跨后缀 {} 个），释放 {}{stop_note}",
                                             r.linked, r.skipped_cross_ext, r.freed_human
                                         )
                                     } else {
                                         format!(
-                                            "替换 {} 个（释放 {}），{} 个报错：{}",
+                                            "替换 {} 个（释放 {}），{} 个报错：{}{stop_note}",
                                             r.linked,
                                             r.freed_human,
                                             r.errors.len(),
@@ -785,19 +926,27 @@ impl PicDietApp {
                             same_ext_only,
                         } => {
                             let gids = fetch_all_pending_dedup_group_ids(&conn, &tier);
-                            match hardlink_dedup_groups(&conn, &gids, &q_dir, same_ext_only) {
+                            match hardlink_dedup_groups(
+                                &mut conn,
+                                &gids,
+                                &q_dir,
+                                same_ext_only,
+                                Some(&op_prog),
+                                Some(op_stop.as_ref()),
+                            ) {
                                 Ok(r) => {
                                     *emb_cache.write().unwrap() = None;
+                                    let stop_note = if r.stopped_early { "（已中途停止）" } else { "" };
                                     BgEvent::OpDone {
                                         ok: r.errors.is_empty() || r.linked > 0,
                                         message: if r.errors.is_empty() {
                                             format!(
-                                                "整层硬链接合并完成：处理 {} 组，替换 {} 个副本，释放 {}",
+                                                "整层硬链接合并完成：处理 {} 组，替换 {} 个副本，释放 {}{stop_note}",
                                                 r.groups_processed, r.linked, r.freed_human
                                             )
                                         } else {
                                             format!(
-                                                "替换 {} 个（释放 {}），{} 个报错：{}",
+                                                "替换 {} 个（释放 {}），{} 个报错：{}{stop_note}",
                                                 r.linked,
                                                 r.freed_human,
                                                 r.errors.len(),
@@ -815,7 +964,7 @@ impl PicDietApp {
                             }
                         }
                         ConfirmAction::UndoBatch { batch_id } => {
-                            match undo_batch(&conn, &batch_id) {
+                            match undo_batch(&mut conn, &batch_id, Some(&op_prog)) {
                                 Ok(r) => {
                                     *emb_cache.write().unwrap() = None;
                                     BgEvent::OpDone {
@@ -844,7 +993,7 @@ impl PicDietApp {
                             }
                         }
                         ConfirmAction::PurgeBatch { batch_id } => {
-                            match purge_quarantine_batch(&conn, &batch_id, &q_dir) {
+                            match purge_quarantine_batch(&conn, &batch_id, &q_dir, Some(&op_prog)) {
                                 Ok(r) => {
                                     let fps = if r.elapsed_sec > 0.001 {
                                         (r.deleted_files as f64 / r.elapsed_sec).round() as usize
@@ -875,7 +1024,7 @@ impl PicDietApp {
                             }
                         }
                         ConfirmAction::PurgeAllQuarantine => {
-                            match purge_all_quarantine(&conn, &q_dir) {
+                            match purge_all_quarantine(&conn, &q_dir, Some(&op_prog)) {
                                 Ok(r) => {
                                     let fps = if r.elapsed_sec > 0.001 {
                                         (r.deleted_files as f64 / r.elapsed_sec).round() as usize
@@ -908,6 +1057,7 @@ impl PicDietApp {
                     }
                 }
             };
+            op_prog.write().unwrap().active = false;
             let _ = tx.send(event);
             ctx.request_repaint();
         });
@@ -1029,6 +1179,11 @@ impl PicDietApp {
             }
         }
 
+        // Keep repainting smoothly while a background bulk file operation is running
+        if self.op_busy {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
         // Detect scan completion
         let is_running = self.pipe_progress.read().unwrap().running;
         if is_running {
@@ -1129,6 +1284,48 @@ impl eframe::App for PicDietApp {
                     if dismiss {
                         self.toast = None;
                     }
+                    ui.add_space(10.0);
+                }
+
+                // Live Bulk File Operation Progress Banner (never freezes UI!)
+                if self.op_busy {
+                    let op = self.op_progress.read().unwrap().clone();
+                    Frame::new()
+                        .fill(Color32::from_rgb(30, 41, 59))
+                        .stroke(Stroke::new(1.5_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&op.label).color(TEXT_PRIMARY).strong());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if danger_button(ui, "停止").clicked() {
+                                        self.op_stop.store(true, Ordering::Relaxed);
+                                    }
+                                    let stat_txt = if op.total > 0 {
+                                        let pct = (op.done as f64 / op.total as f64 * 100.0).min(100.0);
+                                        format!(
+                                            "{} / {} ({:.1}%) · 已释放 {} · {:.0} 项/秒",
+                                            op.done,
+                                            op.total,
+                                            pct,
+                                            fmt_bytes(op.freed_bytes),
+                                            op.speed_per_sec
+                                        )
+                                    } else {
+                                        "准备中...".into()
+                                    };
+                                    ui.label(RichText::new(stat_txt).color(ACCENT).strong());
+                                });
+                            });
+                            ui.add_space(5.0);
+                            let frac = if op.total > 0 {
+                                (op.done as f32 / op.total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.05
+                            };
+                            draw_progress_bar(ui, frac, ACCENT, 7.0);
+                        });
                     ui.add_space(10.0);
                 }
 
@@ -1969,7 +2166,17 @@ impl PicDietApp {
                     ui.checkbox(&mut self.include_dup_group, "连同同组重复图");
 
                     if sel_count > 0 && !self.op_busy {
-                        if danger_button(ui, &format!("移入隔离区 ({sel_count} 张)")).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("移入隔离区 ({sel_count} 张)"))
+                                        .color(Color32::WHITE)
+                                        .size(12.5),
+                                )
+                                .fill(Color32::from_rgb(217, 119, 6)),
+                            )
+                            .clicked()
+                        {
                             let ids: Vec<i64> = self.browse_selected.iter().copied().collect();
                             self.confirm_modal = Some(ConfirmModal {
                                 title: "确认移入安全隔离区".into(),
@@ -1980,10 +2187,27 @@ impl PicDietApp {
                                     self.stats.quarantine_dir
                                 ),
                                 confirm_label: format!("确认移动 {} 张", ids.len()),
-                                danger: true,
+                                danger: false,
                                 action: ConfirmAction::QuarantineIds {
                                     ids,
                                     reason: format!("browse:{}", self.filter.category),
+                                    include_dup_group: self.include_dup_group,
+                                },
+                            });
+                        }
+                        if danger_button(ui, &format!("直接彻底删除 ({sel_count} 张)")).clicked() {
+                            let ids: Vec<i64> = self.browse_selected.iter().copied().collect();
+                            self.confirm_modal = Some(ConfirmModal {
+                                title: "高危操作：跳过隔离区直接永久删除".into(),
+                                body: format!(
+                                    "即将跳过隔离区与回收站，直接永久删除已选的 {} 张图片{}！\n使用多线程 NTFS POSIX 极速直删，立即释放硬盘空间，删除后无法撤销！",
+                                    ids.len(),
+                                    if self.include_dup_group { "（含同组重复副本）" } else { "" }
+                                ),
+                                confirm_label: format!("确认直接彻底删除 {} 张（不可恢复）", ids.len()),
+                                danger: true,
+                                action: ConfirmAction::DirectDeleteIds {
+                                    ids,
                                     include_dup_group: self.include_dup_group,
                                 },
                             });
@@ -1992,7 +2216,7 @@ impl PicDietApp {
 
                     if self.browse_page.total_count > 0 && !self.op_busy {
                         if ui
-                            .small_button(format!("整类全部移入 ({} 张)", self.browse_page.total_count))
+                            .small_button(format!("整类移入隔离区 ({} 张)", self.browse_page.total_count))
                             .clicked()
                         {
                             self.confirm_modal = Some(ConfirmModal {
@@ -2003,8 +2227,42 @@ impl PicDietApp {
                                     fmt_bytes(self.browse_page.total_bytes)
                                 ),
                                 confirm_label: "确认整批移入隔离区".into(),
-                                danger: true,
+                                danger: false,
                                 action: ConfirmAction::QuarantineFiltered {
+                                    filter: self.filter.clone(),
+                                    include_dup_group: self.include_dup_group,
+                                },
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "整类直接彻底删除 ({} 张)",
+                                        self.browse_page.total_count
+                                    ))
+                                    .color(Color32::WHITE)
+                                    .size(12.0),
+                                )
+                                .fill(Color32::from_rgb(185, 28, 28)),
+                            )
+                            .on_hover_text("不移动到隔离区，多线程 POSIX 直接永久删除当前筛选的全部图片（极快、不可撤销）")
+                            .clicked()
+                        {
+                            self.confirm_modal = Some(ConfirmModal {
+                                title: "高危操作：整类跳过隔离区直接永久删除".into(),
+                                body: format!(
+                                    "即将跳过隔离区与回收站，直接永久删除当前筛选命中的全部 {} 张图片（总计 {}）{}！\n采用多线程 NTFS POSIX 极速直删，几秒释放海量空间，但删除后【绝对无法恢复】！\n请先确认当前筛选分类（如截图/表情包）无误。",
+                                    self.browse_page.total_count,
+                                    fmt_bytes(self.browse_page.total_bytes),
+                                    if self.include_dup_group { "（含同组重复副本）" } else { "" }
+                                ),
+                                confirm_label: format!(
+                                    "确认直接彻底删除全部 {} 张（不可恢复）",
+                                    self.browse_page.total_count
+                                ),
+                                danger: true,
+                                action: ConfirmAction::DirectDeleteFiltered {
                                     filter: self.filter.clone(),
                                     include_dup_group: self.include_dup_group,
                                 },
@@ -2152,7 +2410,17 @@ impl PicDietApp {
                         }
                         let sel_n = self.search_selected.len();
                         if sel_n > 0 && !self.op_busy {
-                            if danger_button(ui, &format!("移入隔离区 ({sel_n} 张)")).clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("移入隔离区 ({sel_n} 张)"))
+                                            .color(Color32::WHITE)
+                                            .size(12.5),
+                                    )
+                                    .fill(Color32::from_rgb(217, 119, 6)),
+                                )
+                                .clicked()
+                            {
                                 let ids: Vec<i64> = self.search_selected.iter().copied().collect();
                                 self.confirm_modal = Some(ConfirmModal {
                                     title: "确认移入安全隔离区".into(),
@@ -2161,10 +2429,26 @@ impl PicDietApp {
                                         ids.len()
                                     ),
                                     confirm_label: format!("确认移动 {} 张", ids.len()),
-                                    danger: true,
+                                    danger: false,
                                     action: ConfirmAction::QuarantineIds {
                                         ids,
                                         reason: format!("search:{}", sr.query),
+                                        include_dup_group: self.include_dup_group,
+                                    },
+                                });
+                            }
+                            if danger_button(ui, &format!("直接彻底删除 ({sel_n} 张)")).clicked() {
+                                let ids: Vec<i64> = self.search_selected.iter().copied().collect();
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: "高危操作：跳过隔离区直接永久删除".into(),
+                                    body: format!(
+                                        "即将直接永久删除搜图选中的 {} 张图片（跳过隔离区，不可恢复）！",
+                                        ids.len()
+                                    ),
+                                    confirm_label: format!("确认直接彻底删除 {} 张", ids.len()),
+                                    danger: true,
+                                    action: ConfirmAction::DirectDeleteIds {
+                                        ids,
                                         include_dup_group: self.include_dup_group,
                                     },
                                 });
@@ -2185,10 +2469,41 @@ impl PicDietApp {
                                         fmt_bytes(sr.total_bytes)
                                     ),
                                     confirm_label: format!("确认全部移入 ({} 张)", ids.len()),
-                                    danger: true,
+                                    danger: false,
                                     action: ConfirmAction::QuarantineIds {
                                         ids,
                                         reason: format!("search_all:{}", sr.query),
+                                        include_dup_group: self.include_dup_group,
+                                    },
+                                });
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "全部命中直接删除 ({} 张)",
+                                            sr.all_ids.len()
+                                        ))
+                                        .color(Color32::WHITE)
+                                        .size(12.0),
+                                    )
+                                    .fill(Color32::from_rgb(185, 28, 28)),
+                                )
+                                .clicked()
+                            {
+                                let ids = sr.all_ids.clone();
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: "高危操作：全部搜图命中直接永久删除".into(),
+                                    body: format!(
+                                        "即将跳过隔离区，直接永久删除“{}”命中的全部 {} 张图片（{}）！删除后不可恢复！",
+                                        sr.query,
+                                        ids.len(),
+                                        fmt_bytes(sr.total_bytes)
+                                    ),
+                                    confirm_label: format!("确认直接彻底删除 {} 张（不可恢复）", ids.len()),
+                                    danger: true,
+                                    action: ConfirmAction::DirectDeleteIds {
+                                        ids,
                                         include_dup_group: self.include_dup_group,
                                     },
                                 });
@@ -2729,6 +3044,7 @@ impl PicDietApp {
         let mut close = false;
         let mut nav_delta: i32 = 0;
         let mut quick_quarantine: Option<(i64, String)> = None;
+        let mut quick_direct_delete: Option<(i64, String)> = None;
         let mut zoom_action: Option<f32> = None; // Some(factor) multiply; special: -1.0 = fit, -2.0 = 1:1
         let mut toggle_pause = false;
 
@@ -2839,7 +3155,19 @@ impl PicDietApp {
                             if ui.button("关闭 (Esc)").clicked() {
                                 close = true;
                             }
-                            if !op_busy && danger_button(ui, "移入隔离区 (Del)").clicked() {
+                            if !op_busy && danger_button(ui, "直接彻底删除").clicked() {
+                                quick_direct_delete = Some((item.id, item.rel_path.clone()));
+                            }
+                            if !op_busy
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("移入隔离区 (Del)").color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(217, 119, 6)),
+                                    )
+                                    .clicked()
+                            {
                                 quick_quarantine = Some((item.id, item.rel_path.clone()));
                             }
                             if ui.button("定位文件").clicked() {
@@ -3039,10 +3367,22 @@ impl PicDietApp {
                 title: "确认移入隔离区".into(),
                 body: format!("确认将 {rel} 移入安全隔离区？"),
                 confirm_label: "确认移动".into(),
-                danger: true,
+                danger: false,
                 action: ConfirmAction::QuarantineIds {
                     ids: vec![qid],
                     reason: "preview_single".into(),
+                    include_dup_group: self.include_dup_group,
+                },
+            });
+        } else if let Some((did, rel)) = quick_direct_delete {
+            close = true;
+            self.confirm_modal = Some(ConfirmModal {
+                title: "高危操作：跳过隔离区直接永久删除".into(),
+                body: format!("确认跳过隔离区直接永久删除 {rel}？删除后无法恢复！"),
+                confirm_label: "确认直接彻底删除".into(),
+                danger: true,
+                action: ConfirmAction::DirectDeleteIds {
+                    ids: vec![did],
                     include_dup_group: self.include_dup_group,
                 },
             });

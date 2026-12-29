@@ -491,7 +491,7 @@ pub fn fetch_filtered_ids(conn: &Connection, filter: &ImageFilter, limit: usize)
     vals.push((limit as i64).into());
     let mut ids = Vec::new();
     if let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT id FROM images WHERE {where_sql} ORDER BY size_bytes DESC LIMIT ?"
+        "SELECT id FROM images WHERE {where_sql} LIMIT ?"
     )) {
         if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| r.get::<_, i64>(0)) {
             ids.extend(rows.flatten());
