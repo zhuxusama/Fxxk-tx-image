@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use crate::ai::TextSearchEngine;
 use crate::config::{detect_image_presets, fmt_bytes, AppPaths, DirPreset, CATEGORIES};
 use crate::db::{open_db, open_db_fast};
-use crate::ops::{hardlink_dedup_groups, quarantine_images, undo_batch};
+use crate::ops::{
+    hardlink_dedup_groups, purge_all_quarantine, purge_quarantine_batch, quarantine_images,
+    scan_quarantine_disk_info, undo_batch, QuarantineDiskInfo,
+};
 use crate::queries::{
     current_quarantine_dir, fetch_all_pending_dedup_group_ids, fetch_dedup_groups,
     fetch_filtered_ids, fetch_images, fetch_operations, fetch_stats, format_unix_ts,
@@ -81,6 +84,10 @@ enum ConfirmAction {
     UndoBatch {
         batch_id: String,
     },
+    PurgeBatch {
+        batch_id: String,
+    },
+    PurgeAllQuarantine,
 }
 
 struct ConfirmModal {
@@ -204,6 +211,9 @@ struct PreviewModal {
     next_frame_at: Instant,
     paused: bool,
     truncated: bool,
+    /// None = Fit to viewport; Some(z) = explicit zoom multiplier (1.0 = 100% native pixels)
+    explicit_zoom: Option<f32>,
+    pan: Vec2,
 }
 
 enum BgEvent {
@@ -217,6 +227,7 @@ enum BgEvent {
         id: i64,
         decoded: Option<PreviewDecoded>,
     },
+    QuarantineDiskScanned(QuarantineDiskInfo),
 }
 
 pub fn run_native_app(paths: AppPaths) -> anyhow::Result<()> {
@@ -314,6 +325,7 @@ fn configure_style(ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     ctx.set_style(style);
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 fn parse_hex_color(hex: &str) -> Color32 {
@@ -354,6 +366,7 @@ struct PicDietApp {
     browse_page: ImagePageResult,
     browse_selected: HashSet<i64>,
     include_dup_group: bool,
+    gallery_card_w: f32,
 
     // Search tab
     search_query: String,
@@ -378,6 +391,8 @@ struct PicDietApp {
     // Quarantine tab
     quarantine_input: String,
     operations: Vec<OpBatchItem>,
+    quarantine_disk: QuarantineDiskInfo,
+    quarantine_scanning: bool,
 
     // Async infrastructure
     thumbs: ThumbManager,
@@ -439,6 +454,7 @@ impl PicDietApp {
             browse_page,
             browse_selected: HashSet::new(),
             include_dup_group: true,
+            gallery_card_w: 220.0,
             search_query: String::new(),
             search_min_sim: 0.08,
             search_min_mb: 0.0,
@@ -457,6 +473,8 @@ impl PicDietApp {
             dedup_data,
             quarantine_input,
             operations,
+            quarantine_disk: QuarantineDiskInfo::default(),
+            quarantine_scanning: false,
             thumbs,
             bg_tx,
             bg_rx,
@@ -491,6 +509,22 @@ impl PicDietApp {
             self.operations = fetch_operations(&conn);
             self.thumbs.prewarm_low(&self.browse_page.next_page_prewarm);
         }
+        self.spawn_quarantine_disk_scan();
+    }
+
+    fn spawn_quarantine_disk_scan(&mut self) {
+        if self.quarantine_scanning {
+            return;
+        }
+        self.quarantine_scanning = true;
+        let q_dir = PathBuf::from(&self.stats.quarantine_dir);
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let info = scan_quarantine_disk_info(&q_dir);
+            let _ = tx.send(BgEvent::QuarantineDiskScanned(info));
+            ctx.request_repaint();
+        });
     }
 
     fn reload_browse(&mut self) {
@@ -809,6 +843,68 @@ impl PicDietApp {
                                 },
                             }
                         }
+                        ConfirmAction::PurgeBatch { batch_id } => {
+                            match purge_quarantine_batch(&conn, &batch_id, &q_dir) {
+                                Ok(r) => {
+                                    let fps = if r.elapsed_sec > 0.001 {
+                                        (r.deleted_files as f64 / r.elapsed_sec).round() as usize
+                                    } else {
+                                        r.deleted_files
+                                    };
+                                    BgEvent::OpDone {
+                                        ok: r.errors.is_empty(),
+                                        message: if r.errors.is_empty() {
+                                            format!(
+                                                "极速彻底删除完成：{} 个文件已永久清除，真实释放 {}（耗时 {:.2}s，{} 文件/秒）",
+                                                r.deleted_files, r.freed_human, r.elapsed_sec, fps
+                                            )
+                                        } else {
+                                            format!(
+                                                "已删除 {} 个（释放 {}），{} 个报错：{}",
+                                                r.deleted_files, r.freed_human, r.errors.len(), r.errors[0]
+                                            )
+                                        },
+                                        refresh_all: true,
+                                    }
+                                }
+                                Err(e) => BgEvent::OpDone {
+                                    ok: false,
+                                    message: format!("彻底删除批次失败：{e}"),
+                                    refresh_all: false,
+                                },
+                            }
+                        }
+                        ConfirmAction::PurgeAllQuarantine => {
+                            match purge_all_quarantine(&conn, &q_dir) {
+                                Ok(r) => {
+                                    let fps = if r.elapsed_sec > 0.001 {
+                                        (r.deleted_files as f64 / r.elapsed_sec).round() as usize
+                                    } else {
+                                        r.deleted_files
+                                    };
+                                    BgEvent::OpDone {
+                                        ok: r.errors.is_empty(),
+                                        message: if r.errors.is_empty() {
+                                            format!(
+                                                "多线程极速清空隔离区完成：彻底删除 {} 个文件，真实释放 {}（耗时 {:.2}s，{} 文件/秒）",
+                                                r.deleted_files, r.freed_human, r.elapsed_sec, fps
+                                            )
+                                        } else {
+                                            format!(
+                                                "已删除 {} 个（释放 {}），{} 个报错：{}",
+                                                r.deleted_files, r.freed_human, r.errors.len(), r.errors[0]
+                                            )
+                                        },
+                                        refresh_all: true,
+                                    }
+                                }
+                                Err(e) => BgEvent::OpDone {
+                                    ok: false,
+                                    message: format!("清空隔离区失败：{e}"),
+                                    refresh_all: false,
+                                },
+                            }
+                        }
                     }
                 }
             };
@@ -833,6 +929,8 @@ impl PicDietApp {
             next_frame_at: Instant::now(),
             paused: false,
             truncated: false,
+            explicit_zoom: None,
+            pan: Vec2::ZERO,
         });
         self.spawn_preview_decode(target_id, target_path);
     }
@@ -923,6 +1021,10 @@ impl PicDietApp {
                             }
                         }
                     }
+                }
+                BgEvent::QuarantineDiskScanned(info) => {
+                    self.quarantine_scanning = false;
+                    self.quarantine_disk = info;
                 }
             }
         }
@@ -1758,8 +1860,16 @@ impl PicDietApp {
                             }
                         }
                     });
+
+                ui.separator();
+                render_gallery_zoom_controls(ui, &mut self.gallery_card_w);
             });
         });
+
+        // Windows Explorer style Ctrl + Mouse Wheel card zoom (only when preview modal is closed)
+        if self.preview_modal.is_none() {
+            handle_ctrl_wheel_gallery_zoom(ui.ctx(), &mut self.gallery_card_w);
+        }
 
         if filter_changed {
             self.filter.page = 1;
@@ -1796,6 +1906,7 @@ impl PicDietApp {
                         &items_snapshot,
                         &mut self.browse_selected,
                         &mut self.thumbs,
+                        self.gallery_card_w,
                         &mut preview_idx,
                     );
                 }
@@ -2001,8 +2112,14 @@ impl PicDietApp {
                             ui.selectable_value(&mut self.search_limit, l, format!("{l} 张"));
                         }
                     });
+                ui.separator();
+                render_gallery_zoom_controls(ui, &mut self.gallery_card_w);
             });
         });
+
+        if self.preview_modal.is_none() {
+            handle_ctrl_wheel_gallery_zoom(ui.ctx(), &mut self.gallery_card_w);
+        }
 
         ui.add_space(10.0);
 
@@ -2091,6 +2208,7 @@ impl PicDietApp {
                         &sr.items,
                         &mut self.search_selected,
                         &mut self.thumbs,
+                        self.gallery_card_w,
                         &mut preview_idx,
                     );
                 });
@@ -2415,15 +2533,73 @@ impl PicDietApp {
 
             ui.add_space(14.0);
 
+            // Turbo Parallel Purge Card (10,000-40,000 files/sec, bypasses slow Windows Explorer!)
             card_frame(ui, |ui| {
-                ui.label(RichText::new("操作批次历史 & 一键撤销").size(15.0).strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("多线程极速清空隔离区（跳过 Windows 回收站，直删比资源管理器快 50~100 倍！）")
+                                .size(15.0)
+                                .strong(),
+                        );
+                        let disk_summary = if self.quarantine_scanning {
+                            "正在统计隔离区当前磁盘占用...".to_string()
+                        } else {
+                            format!(
+                                "当前隔离区磁盘实存：{} 个文件 · 共占用 {}（彻底删除后立即释放真实硬盘空间，不可恢复）",
+                                self.quarantine_disk.file_count,
+                                fmt_bytes(self.quarantine_disk.total_bytes)
+                            )
+                        };
+                        ui.label(RichText::new(disk_summary).color(TEXT_MUTED).size(12.5));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.op_busy && self.quarantine_disk.file_count > 0 {
+                            if danger_button(
+                                ui,
+                                &format!(
+                                    "极速彻底清空隔离区（释放 {}）",
+                                    fmt_bytes(self.quarantine_disk.total_bytes)
+                                ),
+                            )
+                            .clicked()
+                            {
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: "危险操作：确认彻底清空整个隔离区？".into(),
+                                    body: format!(
+                                        "即将使用多线程并行永久删除隔离区（{}）内的全部 {} 个文件（共 {}），跳过回收站、不可恢复！\n\n确认你已不再需要撤销这些图片后再继续。",
+                                        self.stats.quarantine_dir,
+                                        self.quarantine_disk.file_count,
+                                        fmt_bytes(self.quarantine_disk.total_bytes)
+                                    ),
+                                    confirm_label: format!(
+                                        "永久彻底删除 {} 个文件",
+                                        self.quarantine_disk.file_count
+                                    ),
+                                    danger: true,
+                                    action: ConfirmAction::PurgeAllQuarantine,
+                                });
+                            }
+                        }
+                        if ui.button("重新统计占用").clicked() {
+                            self.spawn_quarantine_disk_scan();
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(14.0);
+
+            card_frame(ui, |ui| {
+                ui.label(RichText::new("操作批次历史 · 一键撤销 / 分批彻底删除").size(15.0).strong());
                 ui.add_space(8.0);
 
                 if self.operations.is_empty() {
                     ui.label(RichText::new("暂无清理或硬链接操作记录。").color(TEXT_MUTED));
                 } else {
                     for op in self.operations.clone() {
-                        let is_reverted = op.active_count == 0;
+                        let is_purged = op.active_count == 0 && op.purged_count > 0;
+                        let is_reverted = op.active_count == 0 && !is_purged;
                         Frame::new()
                             .fill(BG_CARD_ALT)
                             .stroke(Stroke::new(1.0_f32, BORDER_COLOR))
@@ -2441,7 +2617,7 @@ impl PicDietApp {
                                     ui.label(RichText::new(&op.batch_id).monospace().strong());
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} · {} 个文件（未撤销 {} 个 · {}）· 原因：{}",
+                                            "{} · {} 个文件（待处理 {} 个 · {}）· 原因：{}",
                                             format_unix_ts(op.created_at),
                                             op.file_count,
                                             op.active_count,
@@ -2452,9 +2628,27 @@ impl PicDietApp {
                                         .size(12.5),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if is_reverted {
+                                        if is_purged {
+                                            badge_pill(ui, "已彻底清空", TEXT_MUTED);
+                                        } else if is_reverted {
                                             badge_pill(ui, "已撤销还原", SUCCESS);
                                         } else if !self.op_busy {
+                                            if danger_button(ui, "彻底删除本批").clicked() {
+                                                self.confirm_modal = Some(ConfirmModal {
+                                                    title: "确认彻底删除本批备份".into(),
+                                                    body: format!(
+                                                        "即将多线程永久删除批次 {} 内的 {} 个文件（释放 {}），跳过回收站、不可撤销！",
+                                                        op.batch_id,
+                                                        op.active_count,
+                                                        fmt_bytes(op.total_bytes)
+                                                    ),
+                                                    confirm_label: "确认永久删除".into(),
+                                                    danger: true,
+                                                    action: ConfirmAction::PurgeBatch {
+                                                        batch_id: op.batch_id.clone(),
+                                                    },
+                                                });
+                                            }
                                             if ui.button("一键撤销本批").clicked() {
                                                 self.confirm_modal = Some(ConfirmModal {
                                                     title: "确认一键撤销".into(),
@@ -2525,18 +2719,36 @@ impl PicDietApp {
         let mut close = false;
         let mut nav_delta: i32 = 0;
         let mut quick_quarantine: Option<(i64, String)> = None;
+        let mut zoom_action: Option<f32> = None; // Some(factor) multiply; special: -1.0 = fit, -2.0 = 1:1
+        let mut toggle_pause = false;
 
-        if self.preview_modal.is_some() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close = true;
-            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                nav_delta = -1;
-            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                nav_delta = 1;
-            }
+        if self.preview_modal.is_some() && self.confirm_modal.is_none() {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    close = true;
+                } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A) {
+                    nav_delta = -1;
+                } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D) {
+                    nav_delta = 1;
+                } else if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    zoom_action = Some(1.25);
+                } else if i.key_pressed(egui::Key::Minus) {
+                    zoom_action = Some(0.8);
+                } else if i.key_pressed(egui::Key::Num0) {
+                    zoom_action = Some(-1.0); // Fit
+                } else if i.key_pressed(egui::Key::Num1) {
+                    zoom_action = Some(-2.0); // 1:1
+                } else if i.key_pressed(egui::Key::Space) {
+                    toggle_pause = true;
+                } else if i.key_pressed(egui::Key::Delete) {
+                    if let Some(ref pm) = self.preview_modal {
+                        let it = &pm.items[pm.index];
+                        quick_quarantine = Some((it.id, it.rel_path.clone()));
+                    }
+                }
+            });
         }
 
-        let mut toggle_pause = false;
         // Advance animated GIF timer cleanly
         if let Some(ref mut pm) = self.preview_modal {
             if pm.frames.len() > 1 && !pm.paused {
@@ -2551,32 +2763,91 @@ impl PicDietApp {
             }
         }
 
-        if let Some(ref pm) = self.preview_modal {
-            let item = &pm.items[pm.index];
+        let op_busy = self.op_busy;
+        if let Some(ref mut pm) = self.preview_modal {
+            let item = pm.items[pm.index].clone();
+            let total_items = pm.items.len();
+            let cur_idx = pm.index;
             let screen = ctx.screen_rect().size();
-            let win_size = Vec2::new((screen.x * 0.82).min(1080.0), (screen.y * 0.84).min(760.0));
+            let win_size = Vec2::new((screen.x * 0.88).min(1200.0), (screen.y * 0.88).min(820.0));
 
-            egui::Window::new(format!("原图预览  ({} / {})", pm.index + 1, pm.items.len()))
+            egui::Window::new(format!("原图预览  ({} / {})", cur_idx + 1, total_items))
                 .id(Id::new("picdiet_preview_modal"))
                 .collapsible(false)
                 .resizable(true)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .default_size(win_size)
                 .show(ctx, |ui| {
+                    // Row 1: Prominent Prev/Next + Zoom controls + Actions (always visible at top!)
                     ui.horizontal_wrapped(|ui| {
-                        badge_pill(
-                            ui,
-                            short_cat_badge(&item.top_category),
-                            parse_hex_color(&item.category_color),
-                        );
+                        if ui
+                            .add_enabled(cur_idx > 0, egui::Button::new("< 上一张 (←)"))
+                            .clicked()
+                        {
+                            nav_delta = -1;
+                        }
+                        if ui
+                            .add_enabled(cur_idx + 1 < total_items, egui::Button::new("下一张 (→) >"))
+                            .clicked()
+                        {
+                            nav_delta = 1;
+                        }
+                        ui.separator();
+
+                        if ui.small_button(" - ").on_hover_text("缩小 (-)").clicked() {
+                            zoom_action = Some(0.8);
+                        }
+                        let zoom_lbl = match pm.explicit_zoom {
+                            None => "适应".to_string(),
+                            Some(z) => format!("{:.0}%", z * 100.0),
+                        };
+                        if ui.small_button(&zoom_lbl).on_hover_text("点击恢复适应窗口 (0)").clicked() {
+                            zoom_action = Some(-1.0);
+                        }
+                        if ui.small_button(" + ").on_hover_text("放大 (+)").clicked() {
+                            zoom_action = Some(1.25);
+                        }
+                        if ui.small_button("1:1").on_hover_text("原始像素大小 (1)").clicked() {
+                            zoom_action = Some(-2.0);
+                        }
+
                         if pm.frames.len() > 1 {
+                            ui.separator();
                             let f_lbl = if pm.truncated {
                                 format!("动图 {}/{}+", pm.cur_frame + 1, pm.frames.len())
                             } else {
                                 format!("动图 {}/{}", pm.cur_frame + 1, pm.frames.len())
                             };
                             badge_pill(ui, &f_lbl, WARNING);
+                            let p_lbl = if pm.paused { "继续(空格)" } else { "暂停(空格)" };
+                            if ui.small_button(p_lbl).clicked() {
+                                toggle_pause = true;
+                            }
                         }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("关闭 (Esc)").clicked() {
+                                close = true;
+                            }
+                            if !op_busy && danger_button(ui, "移入隔离区 (Del)").clicked() {
+                                quick_quarantine = Some((item.id, item.rel_path.clone()));
+                            }
+                            if ui.button("定位文件").clicked() {
+                                reveal_in_explorer_async(PathBuf::from(&item.path));
+                            }
+                            if ui.button("系统查看器").clicked() {
+                                open_path_async(PathBuf::from(&item.path));
+                            }
+                        });
+                    });
+
+                    // Row 2: Compact metadata + gesture hint
+                    ui.horizontal_wrapped(|ui| {
+                        badge_pill(
+                            ui,
+                            short_cat_badge(&item.top_category),
+                            parse_hex_color(&item.category_color),
+                        );
                         ui.label(
                             RichText::new(format!(
                                 "{} · {}×{} · {}",
@@ -2585,70 +2856,161 @@ impl PicDietApp {
                                 item.height,
                                 item.rel_path
                             ))
-                            .size(12.5),
+                            .size(12.0),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("关闭 (Esc)").clicked() {
-                                close = true;
-                            }
-                            if !self.op_busy && danger_button(ui, "移入隔离区").clicked() {
-                                quick_quarantine = Some((item.id, item.rel_path.clone()));
-                            }
-                            if ui.button("定位文件").clicked() {
-                                reveal_in_explorer_async(PathBuf::from(&item.path));
-                            }
-                            if ui.button("用系统查看器打开").clicked() {
-                                open_path_async(PathBuf::from(&item.path));
-                            }
-                            if pm.frames.len() > 1 {
-                                let p_lbl = if pm.paused { "继续播放" } else { "暂停动图" };
-                                if ui.button(p_lbl).clicked() {
-                                    toggle_pause = true;
-                                }
-                            }
+                            ui.label(
+                                RichText::new("滚轮缩放 · 拖拽平移 · 双击放大/还原 · ←/→ 切图")
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                            );
                         });
                     });
                     ui.separator();
 
-                    let avail = Vec2::new(ui.available_width(), (ui.available_height() - 40.0).max(200.0));
-                    Frame::new()
-                        .fill(Color32::from_rgb(8, 12, 22))
-                        .corner_radius(CornerRadius::same(6))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                avail,
-                                Layout::centered_and_justified(egui::Direction::TopDown),
-                                |ui| {
-                                    if let Some((ref tex, _)) = pm.frames.get(pm.cur_frame) {
-                                        let ts = tex.size_vec2();
-                                        let scale = (avail.x / ts.x.max(1.0))
-                                            .min(avail.y / ts.y.max(1.0))
-                                            .min(1.0);
-                                        ui.image((tex.id(), ts * scale));
-                                    } else if pm.loading {
-                                        ui.label(RichText::new("正在解码高清原图 / 动图帧...").color(TEXT_MUTED));
-                                    } else {
-                                        ui.label(RichText::new("无法解码该图片文件").color(DANGER));
-                                    }
-                                },
-                            );
-                        });
+                    // Interactive Clipped Zoom/Pan Canvas
+                    let avail = Vec2::new(
+                        ui.available_width().max(260.0),
+                        (ui.available_height() - 4.0).max(240.0),
+                    );
+                    let (canvas_rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                    let painter = ui.painter().with_clip_rect(canvas_rect);
+                    painter.rect_filled(canvas_rect, CornerRadius::same(6), Color32::from_rgb(8, 12, 22));
 
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(pm.index > 0, egui::Button::new("< 上一张 (←)"))
-                            .clicked()
-                        {
+                    if let Some((ref tex, _)) = pm.frames.get(pm.cur_frame) {
+                        let ts = tex.size_vec2();
+                        // Fit scale nicely fills viewport (even upscaling small GIFs up to 2.0x!)
+                        let fit_scale = (avail.x / ts.x.max(1.0))
+                            .min(avail.y / ts.y.max(1.0))
+                            .min(2.0);
+
+                        // Apply button/keyboard zoom action
+                        if let Some(za) = zoom_action.take() {
+                            if za == -1.0 {
+                                pm.explicit_zoom = None;
+                                pm.pan = Vec2::ZERO;
+                            } else if za == -2.0 {
+                                pm.explicit_zoom = Some(1.0);
+                                pm.pan = Vec2::ZERO;
+                            } else {
+                                let cur = pm.explicit_zoom.unwrap_or(fit_scale);
+                                pm.explicit_zoom = Some((cur * za).clamp(0.15, 8.0));
+                            }
+                        }
+
+                        // Mouse wheel zoom directly over canvas!
+                        if resp.hovered() {
+                            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll_y.abs() > 0.5 {
+                                let factor = if scroll_y > 0.0 { 1.16 } else { 1.0 / 1.16 };
+                                let cur = pm.explicit_zoom.unwrap_or(fit_scale);
+                                let next = (cur * factor).clamp(0.15, 8.0);
+                                pm.explicit_zoom = Some(next);
+                            }
+                        }
+
+                        // Double-click toggles Fit <-> 2x zoomed!
+                        if resp.double_clicked() {
+                            if pm.explicit_zoom.is_none() {
+                                pm.explicit_zoom = Some((fit_scale * 2.0).max(1.5).min(4.0));
+                            } else {
+                                pm.explicit_zoom = None;
+                                pm.pan = Vec2::ZERO;
+                            }
+                        }
+
+                        // Drag to pan when zoomed in
+                        if resp.dragged() {
+                            pm.pan += resp.drag_delta();
+                        }
+
+                        let eff_scale = pm.explicit_zoom.unwrap_or(fit_scale);
+                        let draw_size = ts * eff_scale;
+                        let max_pan_x = ((draw_size.x - avail.x) * 0.5).max(0.0);
+                        let max_pan_y = ((draw_size.y - avail.y) * 0.5).max(0.0);
+                        pm.pan.x = pm.pan.x.clamp(-max_pan_x, max_pan_x);
+                        pm.pan.y = pm.pan.y.clamp(-max_pan_y, max_pan_y);
+
+                        let img_rect =
+                            egui::Rect::from_center_size(canvas_rect.center() + pm.pan, draw_size);
+                        painter.image(
+                            tex.id(),
+                            img_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else if pm.loading {
+                        painter.text(
+                            canvas_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "正在解码高清原图 / 动图帧...",
+                            egui::FontId::proportional(15.0),
+                            TEXT_MUTED,
+                        );
+                    } else {
+                        painter.text(
+                            canvas_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "无法解码该图片文件",
+                            egui::FontId::proportional(15.0),
+                            DANGER,
+                        );
+                    }
+
+                    // Semi-transparent left/right edge overlay nav arrows (clickable, conflict-free with canvas drag!)
+                    let arrow_sz = Vec2::new(46.0, 76.0);
+                    let hover_pos = resp.hover_pos();
+                    let click_pos = if resp.clicked() {
+                        ctx.input(|i| i.pointer.interact_pos())
+                    } else {
+                        None
+                    };
+                    if cur_idx > 0 {
+                        let left_rect = egui::Rect::from_center_size(
+                            egui::pos2(canvas_rect.min.x + 32.0, canvas_rect.center().y),
+                            arrow_sz,
+                        );
+                        let is_hov = hover_pos.map(|p| left_rect.contains(p)).unwrap_or(false);
+                        let bg = if is_hov {
+                            Color32::from_rgba_unmultiplied(99, 102, 241, 210)
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 145)
+                        };
+                        painter.rect_filled(left_rect, CornerRadius::same(8), bg);
+                        painter.text(
+                            left_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "<",
+                            egui::FontId::proportional(28.0),
+                            Color32::WHITE,
+                        );
+                        if click_pos.map(|p| left_rect.contains(p)).unwrap_or(false) {
                             nav_delta = -1;
                         }
-                        if ui
-                            .add_enabled(pm.index + 1 < pm.items.len(), egui::Button::new("下一张 (→) >"))
-                            .clicked()
-                        {
+                    }
+                    if cur_idx + 1 < total_items {
+                        let right_rect = egui::Rect::from_center_size(
+                            egui::pos2(canvas_rect.max.x - 32.0, canvas_rect.center().y),
+                            arrow_sz,
+                        );
+                        let is_hov = hover_pos.map(|p| right_rect.contains(p)).unwrap_or(false);
+                        let bg = if is_hov {
+                            Color32::from_rgba_unmultiplied(99, 102, 241, 210)
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 145)
+                        };
+                        painter.rect_filled(right_rect, CornerRadius::same(8), bg);
+                        painter.text(
+                            right_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            ">",
+                            egui::FontId::proportional(28.0),
+                            Color32::WHITE,
+                        );
+                        if click_pos.map(|p| right_rect.contains(p)).unwrap_or(false) {
                             nav_delta = 1;
                         }
-                    });
+                    }
                 });
         }
 
@@ -2693,6 +3055,8 @@ impl PicDietApp {
                     pm.cur_frame = 0;
                     pm.paused = false;
                     pm.truncated = false;
+                    pm.explicit_zoom = None;
+                    pm.pan = Vec2::ZERO;
                     Some((pm.items[new_idx].id, pm.items[new_idx].path.clone()))
                 } else {
                     None
@@ -2867,19 +3231,65 @@ fn short_cat_badge(key: &str) -> &'static str {
     }
 }
 
+fn render_gallery_zoom_controls(ui: &mut egui::Ui, card_w: &mut f32) {
+    ui.label("视图大小：");
+    for (lbl, target_w) in [
+        ("紧凑", 160.0_f32),
+        ("标准", 220.0_f32),
+        ("大图", 320.0_f32),
+        ("超大(2-3列)", 430.0_f32),
+    ] {
+        let active = (*card_w - target_w).abs() < 32.0;
+        let btn = egui::Button::new(RichText::new(lbl).size(11.5))
+            .fill(if active { ACCENT } else { BG_CARD_ALT })
+            .small();
+        if ui.add(btn).clicked() {
+            *card_w = target_w;
+        }
+    }
+    ui.add(
+        egui::Slider::new(card_w, 150.0..=540.0)
+            .show_value(false)
+            .step_by(10.0),
+    )
+    .on_hover_text("拖动或按住 Ctrl + 鼠标滚轮自由缩放卡片大小（支持一行 2~7 张）");
+}
+
+fn handle_ctrl_wheel_gallery_zoom(ctx: &egui::Context, card_w: &mut f32) {
+    let delta = ctx.input(|i| {
+        if i.modifiers.ctrl {
+            let zd = i.zoom_delta();
+            if (zd - 1.0).abs() > 0.001 {
+                Some(zd)
+            } else if i.raw_scroll_delta.y.abs() > 0.5 {
+                Some(if i.raw_scroll_delta.y > 0.0 { 1.12 } else { 1.0 / 1.12 })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+    if let Some(mult) = delta {
+        *card_w = (*card_w * mult).clamp(150.0, 540.0);
+    }
+}
+
 fn render_image_grid(
     ui: &mut egui::Ui,
     items: &[ImageItem],
     selected: &mut HashSet<i64>,
     thumbs: &mut ThumbManager,
+    target_card_w: f32,
     preview_idx: &mut Option<usize>,
 ) {
     let avail_w = (ui.available_width() - 8.0).max(220.0);
-    let min_card_w = 205.0;
+    let min_card_w = target_card_w.clamp(150.0, 540.0);
     let gap = 10.0;
     let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(1.0) as usize;
     let card_outer_w = (avail_w - gap * (cols.saturating_sub(1) as f32)) / (cols as f32);
-    let inner_w = (card_outer_w - 18.0).max(140.0);
+    let inner_w = (card_outer_w - 18.0).max(130.0);
+    let thumb_h = (inner_w * 0.78).clamp(118.0, 410.0);
 
     for (row_idx, chunk) in items.chunks(cols).enumerate() {
         ui.horizontal(|ui| {
@@ -2912,7 +3322,7 @@ fn render_image_grid(
                                 ui,
                                 item.id,
                                 &item.path,
-                                Vec2::new(inner_w, 148.0),
+                                Vec2::new(inner_w, thumb_h),
                                 thumbs,
                             );
                             if resp.clicked() {

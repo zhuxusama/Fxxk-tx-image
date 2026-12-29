@@ -171,6 +171,7 @@ pub struct OpBatchItem {
     pub reason: String,
     pub file_count: u64,
     pub active_count: u64,
+    pub purged_count: u64,
     pub total_bytes: u64,
     pub created_at: f64,
     pub sample_quarantine_path: String,
@@ -610,6 +611,7 @@ pub fn fetch_operations(conn: &Connection) -> Vec<OpBatchItem> {
         "SELECT batch_id, action, COALESCE(MAX(reason), ''),
                 COUNT(*),
                 SUM(CASE WHEN reverted=0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN reverted=2 THEN 1 ELSE 0 END),
                 COALESCE(SUM(CASE WHEN reverted=0 THEN size_bytes ELSE 0 END), 0),
                 MAX(created_at),
                 COALESCE(MIN(quarantine_path), '')
@@ -625,9 +627,10 @@ pub fn fetch_operations(conn: &Connection) -> Vec<OpBatchItem> {
                 reason: r.get(2)?,
                 file_count: r.get::<_, i64>(3)? as u64,
                 active_count: r.get::<_, i64>(4)? as u64,
-                total_bytes: r.get::<_, i64>(5)? as u64,
-                created_at: r.get(6)?,
-                sample_quarantine_path: r.get(7)?,
+                purged_count: r.get::<_, i64>(5)? as u64,
+                total_bytes: r.get::<_, i64>(6)? as u64,
+                created_at: r.get(7)?,
+                sample_quarantine_path: r.get(8)?,
             })
         }) {
             out.extend(rows.flatten());

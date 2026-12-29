@@ -192,8 +192,9 @@ fn decode_thumb_color_image(thumb_dir: &Path, image_id: i64, src_path: &str) -> 
     }
 
     let im = open_image_by_content(src_path)?;
-    let rgb = to_white_rgb(&im, Some(260));
-    if let Some(jpeg) = encode_jpeg_thumb(&rgb, 260, 76) {
+    // Cache at 512px max side so thumbnails stay razor-sharp even in giant 2-3 column gallery mode!
+    let rgb = to_white_rgb(&im, Some(512));
+    if let Some(jpeg) = encode_jpeg_thumb(&rgb, 512, 80) {
         if let Some(parent) = cf.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -263,7 +264,7 @@ pub fn decode_preview_frames(path: &str) -> Option<PreviewDecoded> {
     }
 
     let im = open_image_by_content(path)?;
-    let rgb = to_white_rgb(&im, Some(1600));
+    let rgb = to_white_rgb(&im, Some(2400));
     let size = [rgb.width() as usize, rgb.height() as usize];
     Some(PreviewDecoded::Static(ColorImage::from_rgb(size, rgb.as_raw())))
 }
